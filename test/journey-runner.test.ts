@@ -114,4 +114,23 @@ describe("JourneyRunner", () => {
     expect(platformRepo.result).toMatchObject({ state: "unknown", failedStep: null });
     expect(warning).toHaveBeenCalled();
   });
+
+  const journey = {
+    id: 5, siteId: 1, name: "Checkout", sandboxHosts: ["sandbox.example.com"],
+    steps: [{ type: "fill" as const, locator: { strategy: "label" as const, value: "Card" }, secretKey: "card" }],
+    secrets: { card: "4242424242424242" },
+  };
+  const options = { checkedAt: new Date("2026-06-13T10:00:00.000Z"), runKey: "j", manual: false };
+
+  it("fails a journey that ends up outside the sandbox", async () => {
+    const outside = { ...page(), currentUrl: () => "https://shop.example.com/pay" };
+    const result = await new JourneyRunner(repository(), { openPage: async () => outside }).run(journey, options);
+    expect(result).toMatchObject({ state: "down", message: expect.stringContaining("left the sandbox") });
+  });
+
+  it("redacts secret values quoted in browser errors", async () => {
+    const failing = { ...page(), fill: async () => { throw new Error('locator.fill("4242424242424242") failed'); } };
+    const result = await new JourneyRunner(repository(), { openPage: async () => failing }).run(journey, options);
+    expect(result.message).toBe('locator.fill("[REDACTED]") failed');
+  });
 });

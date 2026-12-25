@@ -13,7 +13,8 @@ function repository(): ChecksRouteRepository {
       method: "POST",
     }),
     updateHttpCheck: vi.fn(),
-    deleteHttpCheck: vi.fn(),
+    deleteHttpCheckSecret: vi.fn(),
+    getSite: vi.fn().mockResolvedValue({ id: 2 }),
     getHttpCheck: vi.fn().mockResolvedValue({
       id: 8,
       siteId: 2,

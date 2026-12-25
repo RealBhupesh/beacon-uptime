@@ -1,0 +1,6 @@
+{
+  // Minimal bindings for integration tests: a throwaway, in-memory D1 database.
+  "name": "beacon-tests",
+  "compatibility_date": "2026-06-13",
+  "d1_databases": [{ "binding": "DB", "database_name": "beacon-tests", "database_id": "00000000-0000-0000-0000-000000000000" }]
+}

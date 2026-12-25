@@ -1,45 +1,26 @@
-import type { Alert } from "./monitor-runner";
-
 export class ResendMailer {
+  private readonly recipients: string[];
+
   constructor(
     private readonly apiKey: string,
-    private readonly to: string,
+    to: string,
     private readonly from: string,
-  ) {}
-
-  async send(alert: Alert): Promise<void> {
-    if (!this.apiKey || !this.to || !this.from) {
-      console.warn("Email alert skipped because Resend is not configured", alert);
-      return;
-    }
-
-    const isDown = alert.kind === "down";
-    const response = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${this.apiKey}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        from: this.from,
-        to: [this.to],
-        subject: `${isDown ? "DOWN" : alert.kind === "recovery" ? "RECOVERED" : "TLS WARNING"}: ${alert.monitorName}`,
-        text: `${alert.monitorName}\n${alert.monitorUrl}\n\n${alert.message}\n\n${alert.occurredAt}`,
-      }),
-    });
-
-    if (!response.ok) {
-      throw new Error(`Resend returned HTTP ${response.status}: ${await response.text()}`);
-    }
+    private readonly fetcher: (input: string, init: RequestInit) => Promise<Response> = (input, init) =>
+      fetch(input, init),
+  ) {
+    this.recipients = (to ?? "").split(",").map((address) => address.trim()).filter(Boolean);
   }
 
-  async sendMessage(
+  async send(
     payload: { subject: string; text: string },
     options: { idempotencyKey: string },
   ): Promise<{ ok: boolean; status: number; error?: string }> {
-    if (!this.apiKey || !this.to) return { ok: true, status: 204 };
-    const response = await fetch("https://api.resend.com/emails", {
+    if (!this.apiKey || !this.from || this.recipients.length === 0) {
+      return { ok: false, status: 400, error: "Email delivery is not configured" };
+    }
+    const response = await this.fetcher("https://api.resend.com/emails", {
       method: "POST",
+      signal: AbortSignal.timeout(10_000),
       headers: {
         authorization: `Bearer ${this.apiKey}`,
         "content-type": "application/json",
@@ -47,13 +28,14 @@ export class ResendMailer {
       },
       body: JSON.stringify({
         from: this.from,
-        to: [this.to],
-        subject: payload.subject,
+        to: this.recipients,
+        subject: payload.subject.replace(/[\r\n]+/g, " "),
         text: payload.text,
       }),
     });
+    const text = await response.text();
     return response.ok
       ? { ok: true, status: response.status }
-      : { ok: false, status: response.status, error: await response.text() };
+      : { ok: false, status: response.status, error: text.slice(0, 500) };
   }
 }

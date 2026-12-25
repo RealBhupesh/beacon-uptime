@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
 import {
   validateApiCheckInput,
   type ApiAssertion,
@@ -10,17 +11,18 @@ import {
   importEncryptionKey,
   type SecretEnvelope,
 } from "../domain/crypto";
+import { encryptionConfigured } from "../domain/config";
 import {
   HttpCheckRunner,
   type ExecutableHttpCheck,
   type HttpCheckResult,
 } from "../services/http-check-runner";
 import type { Env } from "../types";
+import { parseId } from "./params";
 
 export interface ChecksRouteRepository {
   createHttpCheck(input: Record<string, unknown>): Promise<{ id: number; [key: string]: unknown }>;
   updateHttpCheck(id: number, input: Record<string, unknown>): Promise<unknown>;
-  deleteHttpCheck(id: number): Promise<void>;
   getHttpCheck(id: number): Promise<{
     id: number;
     siteId: number;
@@ -35,6 +37,8 @@ export interface ChecksRouteRepository {
   } | null | undefined>;
   saveHttpCheckSecret(checkId: number, envelopeJson: string, keyVersion?: number): Promise<void>;
   getHttpCheckSecret(checkId: number): Promise<{ envelopeJson: string } | null | undefined>;
+  deleteHttpCheckSecret(checkId: number): Promise<void>;
+  getSite(id: number): Promise<unknown>;
   recordHttpCheckResult(input: HttpCheckResult): Promise<boolean>;
 }
 
@@ -50,24 +54,18 @@ interface Dependencies {
   ) => Promise<unknown>;
 }
 
-function numericId(value: string | undefined): number {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed <= 0) throw new Error("Invalid id");
-  return parsed;
+interface CheckSecrets {
+  auth: ApiAuth;
+  secretHeaders: Array<{ name: string; value: string }>;
 }
 
-async function saveSecrets(
-  repository: ChecksRouteRepository,
-  checkId: number,
-  env: Env,
-  secrets: { auth: ApiAuth; secretHeaders: Array<{ name: string; value: string }> },
-): Promise<boolean> {
-  if (secrets.auth.type === "none" && secrets.secretHeaders.length === 0) return false;
-  if (!env.ENCRYPTION_KEY) throw new Error("ENCRYPTION_KEY is required before saving credentials");
-  const key = await importEncryptionKey(env.ENCRYPTION_KEY);
-  const envelope = await encryptSecretJson(secrets, key);
-  await repository.saveHttpCheckSecret(checkId, JSON.stringify(envelope), envelope.version);
-  return true;
+/** Encrypts before anything is written, so a missing key never leaves a half-configured check behind. */
+async function sealSecrets(env: Env, secrets: CheckSecrets): Promise<SecretEnvelope | null> {
+  if (secrets.auth.type === "none" && secrets.secretHeaders.length === 0) return null;
+  if (!encryptionConfigured(env)) {
+    throw new Error("Set an ENCRYPTION_KEY of at least 32 characters before saving credentials");
+  }
+  return encryptSecretJson(secrets, await importEncryptionKey(env.ENCRYPTION_KEY!));
 }
 
 async function executableCheck(
@@ -76,7 +74,7 @@ async function executableCheck(
   checkId: number,
 ): Promise<ExecutableHttpCheck> {
   const check = await repository.getHttpCheck(checkId);
-  if (!check) throw new Error("Check not found");
+  if (!check) throw new HTTPException(404, { message: "Check not found" });
   let secrets: { auth: ApiAuth; secretHeaders: Array<{ name: string; value: string }> } = {
     auth: { type: "none" },
     secretHeaders: [],
@@ -107,8 +105,12 @@ export function createChecksRoutes(dependencies: Dependencies = {}) {
 
   routes.post("/", async (context) => {
     try {
-      const siteId = numericId(context.req.param("siteId"));
+      const siteId = parseId(context.req.param("siteId"));
       const input = validateApiCheckInput(await context.req.json());
+      if (!(await context.var.repository.getSite(siteId))) {
+        return context.json({ error: "Site not found" }, 404);
+      }
+      const envelope = await sealSecrets(context.env, input);
       const now = new Date().toISOString();
       const check = await context.var.repository.createHttpCheck({
         siteId,
@@ -123,20 +125,22 @@ export function createChecksRoutes(dependencies: Dependencies = {}) {
         createdAt: now,
         updatedAt: now,
       });
-      const credentialsConfigured = await saveSecrets(context.var.repository, check.id, context.env, {
-        auth: input.auth,
-        secretHeaders: input.secretHeaders,
-      });
-      return context.json({ check, credentialsConfigured }, 201);
+      if (envelope) {
+        await context.var.repository.saveHttpCheckSecret(check.id, JSON.stringify(envelope), envelope.version);
+      }
+      return context.json({ check, credentialsConfigured: envelope !== null }, 201);
     } catch (error) {
+      if (error instanceof HTTPException) throw error;
       return context.json({ error: error instanceof Error ? error.message : "Invalid API check" }, 400);
     }
   });
 
   routes.put("/:checkId", async (context) => {
     try {
-      const checkId = numericId(context.req.param("checkId"));
-      const input = validateApiCheckInput(await context.req.json());
+      const checkId = parseId(context.req.param("checkId"));
+      const body = await context.req.json();
+      const input = validateApiCheckInput(body);
+      const envelope = await sealSecrets(context.env, input);
       const check = await context.var.repository.updateHttpCheck(checkId, {
         name: input.name,
         url: input.url,
@@ -146,12 +150,17 @@ export function createChecksRoutes(dependencies: Dependencies = {}) {
         bodyType: input.bodyType ?? null,
         assertionsJson: JSON.stringify(input.assertions),
       });
-      const credentialsConfigured = await saveSecrets(context.var.repository, checkId, context.env, {
-        auth: input.auth,
-        secretHeaders: input.secretHeaders,
-      });
+      if (!check) return context.json({ error: "Check not found" }, 404);
+      if (envelope) {
+        await context.var.repository.saveHttpCheckSecret(checkId, JSON.stringify(envelope), envelope.version);
+      } else if ("auth" in body || "secretHeaders" in body) {
+        // Explicitly submitted empty credentials remove the stored ones; omitting them keeps them.
+        await context.var.repository.deleteHttpCheckSecret(checkId);
+      }
+      const credentialsConfigured = Boolean(await context.var.repository.getHttpCheckSecret(checkId));
       return context.json({ check, credentialsConfigured });
     } catch (error) {
+      if (error instanceof HTTPException) throw error;
       return context.json({ error: error instanceof Error ? error.message : "Invalid API check" }, 400);
     }
   });
@@ -161,7 +170,7 @@ export function createChecksRoutes(dependencies: Dependencies = {}) {
       const check = await executableCheck(
         context.var.repository,
         context.env,
-        numericId(context.req.param("checkId")),
+        parseId(context.req.param("checkId")),
       );
       const options = {
         checkedAt: new Date(),
@@ -177,13 +186,9 @@ export function createChecksRoutes(dependencies: Dependencies = {}) {
           ).runOne(target, runOptions));
       return context.json(await runCheck(check, options));
     } catch (error) {
+      if (error instanceof HTTPException) throw error;
       return context.json({ error: error instanceof Error ? error.message : "Unable to test check" }, 400);
     }
-  });
-
-  routes.delete("/:checkId", async (context) => {
-    await context.var.repository.deleteHttpCheck(numericId(context.req.param("checkId")));
-    return context.body(null, 204);
   });
 
   return routes;

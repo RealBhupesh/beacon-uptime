@@ -39,6 +39,12 @@ export function isPrivateHostname(hostname: string): boolean {
   }
 
   if (host.includes(":")) {
+    const mapped = host.match(/^(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mapped) {
+      const high = parseInt(mapped[1], 16);
+      const low = parseInt(mapped[2], 16);
+      return isPrivateHostname(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`);
+    }
     return (
       host === "::" ||
       host === "::1" ||

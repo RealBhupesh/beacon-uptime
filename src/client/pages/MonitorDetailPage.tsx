@@ -14,14 +14,16 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { format, formatDistanceToNow } from "date-fns";
 import { useState } from "react";
 import { api, type SiteDetailData } from "../lib/api";
+import { formatUptime } from "../lib/format";
 import { ApiTestsTab } from "../components/ApiTestsTab";
+import { DailyUptime } from "../components/DailyUptime";
 import { EndpointTab } from "../components/EndpointTab";
 import { IncidentsTab } from "../components/IncidentsTab";
 import { JourneysTab } from "../components/JourneysTab";
+import { LatencyChart } from "../components/LatencyChart";
 import { SiteSettingsTab } from "../components/SiteSettingsTab";
 import { StatusPill } from "../components/StatusPill";
 
@@ -40,6 +42,22 @@ function parseSandboxHosts(value: string): string[] {
   try { return JSON.parse(value) as string[]; } catch { return []; }
 }
 
+function certificateSummary(site: SiteDetailData["site"]) {
+  if (!site.primaryUrl.startsWith("https:")) return <><strong>Not used</strong><p>This site is monitored over plain HTTP.</p></>;
+  if (site.certificateExpiresAt) {
+    const expiresAt = new Date(site.certificateExpiresAt);
+    const expired = expiresAt.getTime() < Date.now();
+    return (
+      <>
+        <strong>{expired ? "Expired" : formatDistanceToNow(expiresAt)}</strong>
+        <p>{expired ? "Expired" : "Expires"} {format(expiresAt, "PPP")}{site.certificateError ? `. Latest refresh failed: ${site.certificateError}` : ""}</p>
+      </>
+    );
+  }
+  if (site.certificateError) return <><strong>Not available</strong><p>{site.certificateError}</p></>;
+  return <><strong>Pending</strong><p>The certificate is inspected within a few minutes.</p></>;
+}
+
 export function MonitorDetailPage() {
   const { id = "" } = useParams();
   const navigate = useNavigate();
@@ -53,38 +71,44 @@ export function MonitorDetailPage() {
   const toggle = useMutation({
     mutationFn: (enabled: boolean) =>
       api(`/api/sites/${id}/enabled`, { method: "PATCH", body: JSON.stringify({ enabled }) }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["site", id] }),
+    onSuccess: () => queryClient.invalidateQueries(),
   });
   const remove = useMutation({
     mutationFn: () => api(`/api/sites/${id}`, { method: "DELETE" }),
-    onSuccess: () => navigate("/"),
+    onSuccess: async () => {
+      await navigate("/");
+      queryClient.removeQueries({ queryKey: ["site", id] });
+      await queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+    },
   });
 
-  if (detail.isLoading) return <div className="page-loading">Mapping the monitored surface…</div>;
-  if (detail.error) return <div className="page-loading">{detail.error.message}</div>;
-  if (!detail.data) return <div className="page-loading">Site unavailable.</div>;
-  const { site, checks, discoveryCandidates, journeys, incidents, warnings, results } = detail.data;
-  const scheduled = results.filter((result) => !result.manual);
-  const chart = [...scheduled].reverse().slice(-100).map((result) => ({
-    time: format(new Date(result.checked_at), "HH:mm"),
-    latency: result.latency_ms,
-    check: result.check_name,
-  }));
-  const healthyChecks = checks.filter((check) => check.currentStatus === "healthy").length;
-  const lastLatency = scheduled[0]?.latency_ms ?? null;
-  const uptime = scheduled.length
-    ? (scheduled.filter((result) => result.state === "healthy" || result.state === "degraded").length / scheduled.length) * 100
-    : 0;
+  if (detail.isLoading) return <div className="page-loading" role="status">Mapping the monitored surface…</div>;
+  if (!detail.data) {
+    return (
+      <div className="page-message" role="alert">
+        <h1>Site unavailable.</h1>
+        <p>{detail.error?.message}</p>
+        <Link className="button button-primary" to="/">Back to all sites</Link>
+      </div>
+    );
+  }
+  const { site, checks, discoveryCandidates, journeys, incidents, warnings, results, daily } = detail.data;
+  const enabledChecks = checks.filter((check) => check.enabled);
+  const healthyChecks = enabledChecks.filter((check) => check.currentStatus === "healthy").length;
+  const primary = checks.find((check) => check.kind === "primary");
+  const total = daily.reduce((sum, day) => sum + day.total, 0);
+  const uptime = total > 0 ? (daily.reduce((sum, day) => sum + day.up, 0) / total) * 100 : null;
+  const actionError = toggle.error ?? remove.error ?? detail.error;
 
   return (
     <div className="app-shell">
       <header className="topbar detail-topbar">
         <div className="brand-lockup"><span className="brand-mark"><ArrowLeft size={17} /></span><Link className="back-link" to="/">All sites</Link></div>
         <nav className="topbar-nav" aria-label="Site sections">
-          <span className="nav-active">{checks.length} checks</span>
-          <span>{journeys.length} journeys</span>
+          <span className="nav-active">{checks.length} {checks.length === 1 ? "check" : "checks"}</span>
+          <span>{journeys.length} {journeys.length === 1 ? "journey" : "journeys"}</span>
         </nav>
-        <StatusPill status={site.currentStatus} />
+        <StatusPill status={site.currentStatus} enabled={site.enabled} />
       </header>
 
       <main className="detail-page">
@@ -95,12 +119,14 @@ export function MonitorDetailPage() {
             <a href={site.primaryUrl} target="_blank" rel="noreferrer">{site.primaryUrl}</a>
           </div>
           <div className="detail-actions">
-            <button className="button button-secondary" onClick={() => toggle.mutate(!site.enabled)}>
+            <button className="button button-secondary" onClick={() => toggle.mutate(!site.enabled)} disabled={toggle.isPending}>
               {site.enabled ? <Pause size={16} /> : <Play size={16} />} {site.enabled ? "Pause site" : "Resume site"}
             </button>
-            <button className="icon-button icon-danger" onClick={() => window.confirm("Delete this site and all monitoring history?") && remove.mutate()} aria-label="Delete site"><Trash2 size={18} /></button>
+            <button className="icon-button icon-danger" onClick={() => window.confirm("Delete this site and all monitoring history?") && remove.mutate()} disabled={remove.isPending} aria-label="Delete site"><Trash2 size={18} /></button>
           </div>
         </section>
+
+        {actionError && <p className="form-error action-message" role="alert">{actionError.message}</p>}
 
         {warnings.length > 0 && (
           <section className="warning-strip">
@@ -113,7 +139,7 @@ export function MonitorDetailPage() {
         <nav className="detail-tabs" aria-label="Site detail">
           {tabs.map((tab) => {
             const Icon = tab.icon;
-            return <button key={tab.id} className={activeTab === tab.id ? "active" : ""} onClick={() => setActiveTab(tab.id)}><Icon size={15} /> {tab.label}</button>;
+            return <button key={tab.id} aria-current={activeTab === tab.id ? "page" : undefined} className={activeTab === tab.id ? "active" : ""} onClick={() => setActiveTab(tab.id)}><Icon size={15} /> {tab.label}</button>;
           })}
         </nav>
 
@@ -121,42 +147,30 @@ export function MonitorDetailPage() {
           {activeTab === "overview" && (
             <div className="overview-stack">
               <section className="overview-metrics">
-                <article><span>Enabled checks</span><strong>{checks.filter((check) => check.enabled).length}</strong><small>{healthyChecks} currently healthy</small></article>
-                <article><span>Observed uptime</span><strong>{uptime.toFixed(2)}<em>%</em></strong><small>scheduled results retained here</small></article>
-                <article><span>Latest response</span><strong>{lastLatency ?? "—"}<em>ms</em></strong><small>{scheduled[0]?.check_name ?? "No result yet"}</small></article>
+                <article><span>Enabled checks</span><strong>{enabledChecks.length}</strong><small>{healthyChecks} healthy at last check</small></article>
+                <article><span>30-day uptime</span><strong>{uptime === null ? "—" : <>{formatUptime(uptime)}<em>%</em></>}</strong><small>{total.toLocaleString()} scheduled results</small></article>
+                <article><span>Latest response</span><strong>{primary?.lastLatencyMs ?? "—"}<em>ms</em></strong><small>{primary?.name ?? "No result yet"}</small></article>
                 <article><span>Open incidents</span><strong>{incidents.filter((incident) => !(incident.closed_at ?? incident.closedAt)).length}</strong><small>grouped at site level</small></article>
               </section>
 
               <section className="detail-grid">
-                <article className="chart-panel">
-                  <div className="panel-heading"><div><p className="eyebrow">Response envelope</p><h2>All scheduled checks</h2></div><strong>{lastLatency ?? "—"} ms</strong></div>
-                  <div className="large-chart">
-                    <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 760, height: 320 }}>
-                      <AreaChart data={chart}>
-                        <defs><linearGradient id="latency-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="#8e8cff" stopOpacity=".55" /><stop offset="1" stopColor="#8e8cff" stopOpacity="0" /></linearGradient></defs>
-                        <CartesianGrid vertical={false} stroke="#30366f" />
-                        <XAxis dataKey="time" tickLine={false} axisLine={false} minTickGap={32} />
-                        <YAxis tickLine={false} axisLine={false} width={56} />
-                        <Tooltip contentStyle={{ background: "#1c1e54", border: "1px solid #454b8f", borderRadius: "8px" }} />
-                        <Area dataKey="latency" type="monotone" stroke="#a9adff" strokeWidth={2} fill="url(#latency-fill)" />
-                      </AreaChart>
-                    </ResponsiveContainer>
-                  </div>
-                </article>
+                <LatencyChart checks={checks} results={results} />
                 <article className="certificate-panel">
                   <p className="eyebrow">Transport security</p>
                   <h2>TLS certificate</h2>
                   <Gauge size={28} />
-                  <strong>{site.certificateExpiresAt ? formatDistanceToNow(new Date(site.certificateExpiresAt)) : "Pending inspection"}</strong>
-                  <p>{site.certificateExpiresAt ? `Expires ${format(new Date(site.certificateExpiresAt), "PPP")}` : "Certificate metadata refreshes hourly."}</p>
+                  {certificateSummary(site)}
                 </article>
               </section>
+
+              <DailyUptime daily={daily} />
 
               <section className="history-panel">
                 <div className="panel-heading"><div><p className="eyebrow">Observation log</p><h2>Recent signals</h2></div><span>Manual tests excluded from uptime</span></div>
                 <div className="table-wrap"><table><thead><tr><th>Time</th><th>Check</th><th>Mode</th><th>Result</th><th>HTTP</th><th>Latency</th></tr></thead><tbody>
-                  {results.slice(0, 50).map((result) => <tr key={result.id}><td>{format(new Date(result.checked_at), "MMM d, HH:mm:ss")}</td><td>{result.check_name}</td><td><span className="mode-chip">{result.manual ? "Manual" : "Scheduled"}</span></td><td><span className={`text-${result.state === "healthy" ? "up" : result.state === "down" ? "down" : "warn"}`}>{result.state}</span></td><td>{result.status_code ?? "—"}</td><td>{result.latency_ms} ms</td></tr>)}
+                  {results.slice(0, 50).map((result) => <tr key={result.id}><td>{format(new Date(result.checked_at), "MMM d, HH:mm:ss")}</td><td>{result.check_name}</td><td><span className="mode-chip">{result.manual ? "Manual" : "Scheduled"}</span></td><td><span className={`text-${result.state === "healthy" ? "up" : result.state === "down" ? "down" : "warn"}`} title={result.message}>{result.state}</span></td><td>{result.status_code ?? "—"}</td><td>{result.latency_ms} ms</td></tr>)}
                 </tbody></table></div>
+                {results.length === 0 && <div className="compact-empty"><strong>No results yet</strong><p>The first scheduled check runs within a minute.</p></div>}
               </section>
             </div>
           )}

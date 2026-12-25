@@ -6,6 +6,8 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   build: {
     outDir: "dist/client",
+    // Inlined data: URIs would be blocked by the Content-Security-Policy in public/_headers.
+    assetsInlineLimit: 0,
   },
   server: {
     proxy: {

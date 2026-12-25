@@ -5,9 +5,7 @@ import type { Env } from "../src/worker/types";
 
 function repository(): JourneysRouteRepository {
   return {
-    getSiteDetail: vi.fn().mockResolvedValue({
-      site: { id: 1, sandboxHostsJson: '["sandbox.example.com"]' },
-    }),
+    getSite: vi.fn().mockResolvedValue({ id: 1, sandboxHostsJson: '["sandbox.example.com"]' }),
     listJourneys: vi.fn().mockResolvedValue([]),
     createJourney: vi.fn().mockResolvedValue({ id: 3, siteId: 1, name: "Checkout" }),
     updateJourney: vi.fn(),

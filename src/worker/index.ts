@@ -1,62 +1,113 @@
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import { D1Repository } from "./db/repository";
+import { HTTPException } from "hono/http-exception";
+import { secureHeaders } from "hono/secure-headers";
+import { D1Repository, MAX_SITES } from "./db/repository";
 import { createSessionToken, verifyPassword, verifySessionToken } from "./domain/auth";
+import { authConfigProblems, emailConfigured, encryptionConfigured, sessionSigningKey } from "./domain/config";
+import { LimitError } from "./domain/errors";
 import { isAllowedMutationOrigin } from "./domain/security";
-import { validateMonitorInput } from "./domain/validation";
 import { createChecksRoutes } from "./routes/checks";
 import { createJourneysRoutes } from "./routes/journeys";
 import { createSitesRoutes } from "./routes/sites";
-import { HttpCheckRunner } from "./services/http-check-runner";
-import { MonitorRunner } from "./services/monitor-runner";
-import { MonitorScheduler, type MonitorQueueMessage, type ScheduledCheck } from "./services/scheduler";
-import { SiteIncidentService } from "./services/site-incident-service";
-import { NotificationService } from "./services/notification-service";
-import { ResendMailer } from "./services/resend-mailer";
-import { NodeTlsCertificateInspector } from "./services/tls-inspector";
-import { hydrateScheduledCheck } from "./services/scheduled-checks";
-import { JourneyRunner, openCloudflareJourneyPage } from "./services/journey-runner";
-import {
-  decryptSecretJson,
-  importEncryptionKey,
-  type SecretEnvelope,
-} from "./domain/crypto";
-import type { JourneyStep } from "./domain/journeys";
+import { createMailer, runQueueBatch, runScheduled } from "./scheduled";
+import type { MonitorQueueMessage } from "./services/scheduler";
 import type { Env } from "./types";
+
+const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
+const LOGIN_LIMIT = { limit: 10, windowMs: 15 * 60_000 };
+const HEARTBEAT_STALE_MS = 5 * 60_000;
 
 type Variables = { repository: D1Repository };
 const app = new Hono<{ Bindings: Env; Variables: Variables }>();
 
+app.onError((error, context) => {
+  if (error instanceof HTTPException) return context.json({ error: error.message }, error.status);
+  if (error instanceof LimitError) return context.json({ error: error.message }, 409);
+  if (error instanceof SyntaxError) return context.json({ error: "Request body must be valid JSON" }, 400);
+  console.error("Request failed", {
+    method: context.req.method,
+    path: context.req.path,
+    error: error.stack ?? String(error),
+  });
+  return context.json({ error: "Something went wrong. Check the Worker logs for details." }, 500);
+});
+
+app.use("/api/*", secureHeaders({ xFrameOptions: "DENY", referrerPolicy: "no-referrer" }));
+app.use(
+  "/api/*",
+  bodyLimit({
+    maxSize: 256 * 1024,
+    onError: (context) => context.json({ error: "Request body is too large" }, 413),
+  }),
+);
 app.use("/api/*", async (context, next) => {
+  context.header("cache-control", "no-store");
+  if (!["GET", "HEAD", "OPTIONS"].includes(context.req.method) && !isAllowedMutationOrigin(context.req.raw)) {
+    return context.json({ error: "Invalid request origin" }, 403);
+  }
   context.set("repository", new D1Repository(context.env.DB));
-  await next();
+  return next();
+});
+
+/** Unauthenticated so an external service can watch the watcher. Reveals no site details. */
+app.get("/api/health", async (context) => {
+  try {
+    const lastRunAt = await context.var.repository.getHeartbeat();
+    const running = lastRunAt !== null && Date.now() - new Date(lastRunAt).getTime() < HEARTBEAT_STALE_MS;
+    return context.json({ status: running ? "ok" : "stalled", lastRunAt }, running ? 200 : 503);
+  } catch (error) {
+    console.error("Health check failed", { error: String(error) });
+    return context.json({ status: "unavailable", lastRunAt: null }, 503);
+  }
+});
+
+app.use("/api/*", async (context, next) => {
+  const problems = authConfigProblems(context.env);
+  if (problems.length === 0) return next();
+  console.error("Beacon is not configured", { problems });
+  return context.json({ error: `Beacon is not configured: ${problems.join("; ")}` }, 503);
 });
 
 app.post("/api/auth/login", async (context) => {
-  const { password } = await context.req.json<{ password?: string }>();
-  if (!password || !(await verifyPassword(password, context.env.ADMIN_PASSWORD_HASH))) {
+  const body = await context.req.json<{ password?: unknown } | null>();
+  const password = body?.password;
+  if (typeof password !== "string" || password.length === 0 || password.length > 1024) {
     return context.json({ error: "Invalid password" }, 401);
   }
-  setCookie(context, "beacon_session", await createSessionToken(context.env.SESSION_SECRET), {
-    httpOnly: true,
-    secure: new URL(context.req.url).protocol === "https:",
-    sameSite: "Strict",
-    path: "/",
-    maxAge: 60 * 60 * 24 * 7,
-  });
+  const client = context.req.header("cf-connecting-ip") ?? "local";
+  const retryAfter = await context.var.repository.consumeLoginAttempt(client, LOGIN_LIMIT);
+  if (retryAfter > 0) {
+    context.header("retry-after", String(retryAfter));
+    return context.json(
+      { error: `Too many attempts. Try again in ${Math.ceil(retryAfter / 60)} minute(s).` },
+      429,
+    );
+  }
+  if (!(await verifyPassword(password, context.env.ADMIN_PASSWORD_HASH))) {
+    return context.json({ error: "Invalid password" }, 401);
+  }
+  await context.var.repository.clearLoginAttempts(client);
+  setCookie(
+    context,
+    "beacon_session",
+    await createSessionToken(sessionSigningKey(context.env), new Date(), SESSION_TTL_SECONDS),
+    {
+      httpOnly: true,
+      secure: new URL(context.req.url).protocol === "https:",
+      sameSite: "Strict",
+      path: "/",
+      maxAge: SESSION_TTL_SECONDS,
+    },
+  );
   return context.json({ authenticated: true });
 });
 
 app.use("/api/*", async (context, next) => {
-  if (context.req.path === "/api/auth/login") return next();
   const token = getCookie(context, "beacon_session");
-  if (!token || !(await verifySessionToken(token, context.env.SESSION_SECRET))) {
+  if (!token || !(await verifySessionToken(token, sessionSigningKey(context.env)))) {
     return context.json({ error: "Unauthorized" }, 401);
-  }
-  if (!["GET", "HEAD", "OPTIONS"].includes(context.req.method)) {
-    if (!isAllowedMutationOrigin(context.req.raw)) {
-      return context.json({ error: "Invalid request origin" }, 403);
-    }
   }
   return next();
 });
@@ -72,312 +123,60 @@ app.route("/api/sites/:siteId/checks", createChecksRoutes());
 app.route("/api/sites/:siteId/journeys", createJourneysRoutes());
 
 app.get("/api/dashboard", async (context) => {
-  const siteRows = await context.var.repository.listSites();
-  const activeIncidents = siteRows.filter((row) => row.current_status === "down").length;
-  const healthy = siteRows.filter((row) => row.current_status === "healthy").length;
-  const averageLatency =
-    siteRows.length === 0
-      ? 0
-      : Math.round(
-          siteRows.reduce((total, row) => total + Number(row.average_latency_ms ?? 0), 0) /
-            siteRows.length,
-        );
+  const [sites, lastRunAt, warnings] = await Promise.all([
+    context.var.repository.listSites() as Promise<Array<Record<string, unknown>>>,
+    context.var.repository.getHeartbeat(),
+    context.var.repository.listGlobalWarnings(),
+  ]);
+  const active = sites.filter((site) => site.enabled);
+  const latencies = active
+    .map((site) => site.average_latency_ms)
+    .filter((value): value is number => typeof value === "number");
   return context.json({
-    sites: siteRows,
-    summary: { total: siteRows.length, healthy, activeIncidents, averageLatency },
+    sites,
+    summary: {
+      total: sites.length,
+      limit: MAX_SITES,
+      healthy: active.filter((site) => site.current_status === "healthy").length,
+      activeIncidents: active.filter((site) => site.current_status === "down").length,
+      averageLatency: latencies.length
+        ? Math.round(latencies.reduce((total, value) => total + value, 0) / latencies.length)
+        : null,
+    },
+    system: {
+      lastRunAt,
+      schedulerHealthy: lastRunAt !== null && Date.now() - new Date(lastRunAt).getTime() < HEARTBEAT_STALE_MS,
+      emailConfigured: emailConfigured(context.env),
+      encryptionConfigured: encryptionConfigured(context.env),
+      warnings: warnings.map(({ id, kind, message, occurredAt }) => ({ id, kind, message, occurredAt })),
+    },
   });
 });
 
-app.post("/api/monitors/test", async (context) => {
-  const input = validateMonitorInput(await context.req.json());
-  const runner = new MonitorRunner(
-    context.var.repository,
-    { send: async () => undefined },
-    { fetch: (input, init) => fetch(input, init) },
-  );
-  const result = await runner.checkOne({
-    id: 0,
-    ...input,
-    currentStatus: "unknown",
-    openIncidentId: null,
-    lastCertificateCheckAt: null,
-  });
-  return context.json(result);
-});
-
-app.post("/api/monitors", async (context) => {
-  try {
-    const monitor = await context.var.repository.createMonitor(validateMonitorInput(await context.req.json()));
-    const runner = new MonitorRunner(
-      context.var.repository,
-      new ResendMailer(context.env.RESEND_API_KEY, context.env.ALERT_EMAIL, context.env.ALERT_FROM),
-      { fetch: (input, init) => fetch(input, init) },
-      new NodeTlsCertificateInspector(),
-    );
-    context.executionCtx.waitUntil(
-      runner.runOne({
-        id: monitor.id,
-        name: monitor.name,
-        url: monitor.url,
-        keyword: monitor.keyword,
-        certificateWarningDays: monitor.certificateWarningDays,
-        currentStatus: monitor.currentStatus,
-        openIncidentId: null,
-        lastCertificateCheckAt: monitor.lastCertificateCheckAt,
-        certificateExpiresAt: monitor.certificateExpiresAt,
-        lastCertificateAlertAt: monitor.lastCertificateAlertAt,
-      }),
-    );
-    return context.json(monitor, 201);
-  } catch (error) {
-    return context.json({ error: error instanceof Error ? error.message : "Unable to create monitor" }, 400);
+app.post("/api/notifications/test", async (context) => {
+  if (!emailConfigured(context.env)) {
+    return context.json({ error: "Set RESEND_API_KEY, ALERT_EMAIL and ALERT_FROM to enable email alerts" }, 400);
   }
+  const result = await createMailer(context.env).send(
+    {
+      subject: "Beacon test alert",
+      text: `Email alerts are working.\n\n${new Date().toISOString()}`,
+    },
+    { idempotencyKey: `test_${crypto.randomUUID()}` },
+  );
+  return result.ok
+    ? context.json({ delivered: true })
+    : context.json({ error: `Email provider refused the message: ${result.error ?? result.status}` }, 502);
 });
 
-app.get("/api/monitors/:id", async (context) => {
-  const id = Number(context.req.param("id"));
-  const monitor = await context.var.repository.getMonitor(id);
-  if (!monitor) return context.json({ error: "Monitor not found" }, 404);
-  return context.json({ monitor, ...(await context.var.repository.history(id)) });
-});
-
-app.put("/api/monitors/:id", async (context) => {
-  const id = Number(context.req.param("id"));
-  const input = validateMonitorInput(await context.req.json());
-  const monitor = await context.var.repository.updateMonitor(id, input);
-  if (!monitor) return context.json({ error: "Monitor not found" }, 404);
-  return context.json(monitor);
-});
-
-app.patch("/api/monitors/:id/enabled", async (context) => {
-  const id = Number(context.req.param("id"));
-  const { enabled } = await context.req.json<{ enabled: boolean }>();
-  const monitor = await context.var.repository.updateMonitor(id, { enabled: Boolean(enabled) });
-  if (!monitor) return context.json({ error: "Monitor not found" }, 404);
-  return context.json(monitor);
-});
-
-app.delete("/api/monitors/:id", async (context) => {
-  await context.var.repository.deleteMonitor(Number(context.req.param("id")));
-  return context.body(null, 204);
-});
-
+app.all("/api/*", (context) => context.json({ error: "Not found" }, 404));
 app.all("*", (context) => context.env.ASSETS.fetch(context.req.raw));
-
-async function runScheduled(env: Env, scheduledTime: number): Promise<void> {
-  const repository = new D1Repository(env.DB);
-  const now = new Date(scheduledTime);
-  const scheduler = createScheduler(env, repository);
-  await scheduler.runScheduled(now);
-}
-
-type DueCheckRow = Awaited<ReturnType<D1Repository["listDueHttpChecks"]>>[number];
-type ScheduledDueCheck = ScheduledCheck & { row: DueCheckRow };
-
-async function runDueRows(
-  repository: D1Repository,
-  rows: DueCheckRow[],
-  checkedAt: Date,
-  encryptionKey?: string,
-): Promise<void> {
-  if (rows.length === 0) return;
-  const runner = new HttpCheckRunner(repository, { fetch: (input, init) => fetch(input, init) });
-  const incidents = new SiteIncidentService(repository);
-  const executable = await Promise.all(
-    rows.map((row) => hydrateScheduledCheck(row.check, repository, encryptionKey)),
-  );
-  const results = await runner.runMany(executable, checkedAt);
-  for (let index = 0; index < results.length; index += 1) {
-    const row = rows[index];
-    const result = results[index];
-    await incidents.apply({
-      siteId: row.site.id,
-      siteName: row.site.name,
-      siteUrl: row.site.primaryUrl,
-      checkId: row.check.id,
-      checkName: row.check.name,
-      checkedAt: result.checkedAt,
-      state: result.state,
-      message: result.message,
-    });
-  }
-}
-
-function createScheduler(env: Env, repository = new D1Repository(env.DB)): MonitorScheduler {
-  const mailer = new ResendMailer(env.RESEND_API_KEY, env.ALERT_EMAIL, env.ALERT_FROM);
-  return new MonitorScheduler(
-    {
-      acquireLease: (key, expiresAt) => repository.acquireLease(key, expiresAt),
-      releaseLease: (key) => repository.releaseLease(key),
-      listDueHttpChecks: async (limit) =>
-        (await repository.listDueHttpChecks(limit)).map((row) => ({
-          id: row.check.id,
-          row,
-        })) satisfies ScheduledDueCheck[],
-      createOperationalWarning: (kind, message, siteId, occurredAt) =>
-        repository.createOperationalWarning(kind, message, siteId, occurredAt),
-      deleteExpiredSiteData: (cutoff, batchSize) =>
-        repository.deleteExpiredSiteData(cutoff, batchSize),
-    },
-    {
-      runChecks: async (checks, checkedAt) => {
-        await runDueRows(
-          repository,
-          (checks as ScheduledDueCheck[]).map((check) => check.row),
-          checkedAt,
-          env.ENCRYPTION_KEY,
-        );
-        return [];
-      },
-      runJourneys: async (checkedAt) => {
-        const due = await repository.listDueJourneys(2);
-        if (due.length > 1) {
-          await repository.createOperationalWarning(
-            "journey_capacity",
-            `${due.length - 1} journey(s) deferred to stay within the hourly browser budget`,
-            null,
-            checkedAt.toISOString(),
-          );
-        }
-        const journey = due[0];
-        if (!journey) return;
-        const [stored, detail] = await Promise.all([
-          repository.getJourneySecret(journey.id),
-          repository.getSiteDetail(journey.siteId),
-        ]);
-        if (!detail) return;
-        let secrets: Record<string, string> = {};
-        if (stored) {
-          if (!env.ENCRYPTION_KEY) {
-            throw new Error("ENCRYPTION_KEY is required to run authenticated journeys");
-          }
-          const key = await importEncryptionKey(env.ENCRYPTION_KEY);
-          secrets = await decryptSecretJson(
-            JSON.parse(stored.envelopeJson) as SecretEnvelope,
-            key,
-          );
-        }
-        const runner = new JourneyRunner(repository, {
-          openPage: () => {
-            if (!env.BROWSER) throw new Error("Browser binding unavailable");
-            return openCloudflareJourneyPage(env.BROWSER);
-          },
-        });
-        const result = await runner.run(
-          {
-            id: journey.id,
-            siteId: journey.siteId,
-            name: journey.name,
-            sandboxHosts: JSON.parse(detail.site.sandboxHostsJson) as string[],
-            steps: (await repository.getJourney(journey.id))!.steps.map(
-              (step) => JSON.parse(step.configJson) as JourneyStep,
-            ),
-            secrets,
-          },
-          {
-            checkedAt,
-            runKey: `journey:${journey.id}:${checkedAt.toISOString().slice(0, 13)}`,
-            manual: false,
-          },
-        );
-        if (result.state !== "unknown") {
-          await new SiteIncidentService(repository).applyJourney({
-            siteId: detail.site.id,
-            siteName: detail.site.name,
-            siteUrl: detail.site.primaryUrl,
-            journeyId: journey.id,
-            journeyName: journey.name,
-            checkedAt: result.checkedAt,
-            state: result.state,
-            message: result.message,
-          });
-        }
-      },
-      refreshTls: async (checkedAt) => {
-        const inspector = new NodeTlsCertificateInspector();
-        const siteRows = await repository.listEnabledHttpsSites();
-        for (const site of siteRows) {
-          try {
-            const expiresAt = await inspector.inspect(site.primaryUrl);
-            await repository.updateSiteCertificate(site.id, expiresAt, checkedAt.toISOString());
-            const warningAt = new Date(
-              checkedAt.getTime() + site.certificateWarningDays * 24 * 60 * 60_000,
-            );
-            const lastAlert = site.lastCertificateAlertAt
-              ? new Date(site.lastCertificateAlertAt)
-              : null;
-            const mayAlert =
-              !lastAlert || checkedAt.getTime() - lastAlert.getTime() >= 24 * 60 * 60_000;
-            if (new Date(expiresAt) <= warningAt && mayAlert) {
-              await repository.enqueueCertificateNotification({
-                siteId: site.id,
-                siteName: site.name,
-                siteUrl: site.primaryUrl,
-                expiresAt,
-                occurredAt: checkedAt.toISOString(),
-              });
-            }
-          } catch (error) {
-            await repository.createOperationalWarning(
-              "tls_refresh",
-              error instanceof Error ? error.message : "TLS refresh failed",
-              site.id,
-              checkedAt.toISOString(),
-            );
-          }
-        }
-      },
-      deliverNotifications: async (checkedAt) => {
-        const service = new NotificationService(repository, {
-          send: (payload, options) => mailer.sendMessage(payload, options),
-        });
-        const due = await repository.listDueNotifications(checkedAt.toISOString());
-        for (const notification of due) {
-          await service.deliver({
-            id: notification.id,
-            siteId: notification.siteId ?? 0,
-            incidentId: notification.incidentId,
-            kind: notification.kind,
-            idempotencyKey: notification.idempotencyKey,
-            status: notification.status,
-            payloadJson: notification.payloadJson,
-            attempts: notification.attempts,
-            createdAt: notification.createdAt,
-          });
-        }
-      },
-    },
-    env.MONITOR_QUEUE,
-  );
-}
-
-async function runQueueBatch(
-  batch: MessageBatch<MonitorQueueMessage>,
-  env: Env,
-): Promise<void> {
-  const repository = new D1Repository(env.DB);
-  for (const message of batch.messages) {
-    try {
-      if (message.body.kind === "http-shard") {
-        const rows = await repository.getHttpChecksByIds(message.body.checkIds ?? []);
-        await runDueRows(repository, rows, new Date(message.body.scheduledAt), env.ENCRYPTION_KEY);
-      }
-      message.ack();
-    } catch (error) {
-      console.error("Queue message failed", error);
-      message.retry();
-    }
-  }
-}
 
 export default {
   fetch: app.fetch,
-  scheduled(_controller: ScheduledController, env: Env, context: ExecutionContext) {
-    context.waitUntil(runScheduled(env, _controller.scheduledTime));
-  },
-  queue(batch: MessageBatch<MonitorQueueMessage>, env: Env, context: ExecutionContext) {
-    context.waitUntil(runQueueBatch(batch, env));
-  },
+  // Returning the promise (instead of waitUntil) records failed runs as failures in Cloudflare.
+  scheduled: (controller: ScheduledController, env: Env) => runScheduled(env, controller.scheduledTime),
+  queue: (batch: MessageBatch<MonitorQueueMessage>, env: Env) => runQueueBatch(batch, env),
 };
 
 export { app, runQueueBatch, runScheduled };

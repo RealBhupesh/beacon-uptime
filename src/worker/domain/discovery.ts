@@ -163,6 +163,14 @@ export function extractOpenApiCandidates(
   return candidates;
 }
 
+// Following these with a scheduled GET could end sessions or change data on badly behaved sites.
+const UNSAFE_LINK = /(?:log|sign)[-_]?(?:out|off)|unsubscribe|delete|remove|destroy|add[-_]to[-_]cart/i;
+
+export function isSafeAutomaticTarget(url: string): boolean {
+  const { pathname, search } = new URL(url);
+  return !UNSAFE_LINK.test(pathname + search);
+}
+
 function score(candidate: DiscoveryCandidate): number {
   const value = `${candidate.url} ${candidate.label ?? ""}`.toLowerCase();
   let result = candidate.source === "openapi" ? 50 : candidate.source === "sitemap" ? 25 : 10;
@@ -193,7 +201,7 @@ export function rankDiscoveryCandidates(
     }
   }
   return [...deduped.values()]
-    .filter((candidate) => candidate.automatic)
+    .filter((candidate) => candidate.automatic && isSafeAutomaticTarget(candidate.url))
     .map((candidate) => ({ ...candidate, confidence: Math.min(100, Math.max(1, score(candidate))) }))
     .sort((left, right) => right.confidence - left.confidence || left.url.localeCompare(right.url))
     .slice(0, limit);

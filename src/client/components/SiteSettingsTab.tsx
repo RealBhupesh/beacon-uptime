@@ -28,7 +28,7 @@ export function SiteSettingsTab({ site }: SiteSettingsTabProps) {
           discoveryEnabled,
         }),
       }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["site", String(site.id)] }),
+    onSuccess: () => queryClient.invalidateQueries(),
   });
 
   function submit(event: FormEvent) {
@@ -41,13 +41,13 @@ export function SiteSettingsTab({ site }: SiteSettingsTabProps) {
       <form className="builder-panel" onSubmit={submit}>
         <p className="eyebrow">Site configuration</p>
         <h2>Control the boundary.</h2>
-        <label>Site name<input value={name} onChange={(event) => setName(event.target.value)} /></label>
-        <label>Primary URL<input type="url" value={primaryUrl} onChange={(event) => setPrimaryUrl(event.target.value)} /></label>
+        <label>Site name<input required maxLength={80} value={name} onChange={(event) => setName(event.target.value)} /></label>
+        <label>Primary URL<input required type="url" value={primaryUrl} onChange={(event) => setPrimaryUrl(event.target.value)} /></label>
         <label>TLS warning threshold<div className="input-suffix"><input type="number" min={1} max={90} value={certificateWarningDays} onChange={(event) => setCertificateWarningDays(Number(event.target.value))} /><span>days</span></div></label>
         <label>Sandbox hosts <span>comma separated</span><textarea rows={4} value={sandboxHosts} onChange={(event) => setSandboxHosts(event.target.value)} placeholder="sandbox.example.com, api-test.example.com" /></label>
         <label className="check-line"><input type="checkbox" checked={discoveryEnabled} onChange={(event) => setDiscoveryEnabled(event.target.checked)} /><span><strong>Public discovery enabled</strong><small>Reruns remain read-only and same-origin.</small></span></label>
-        {save.error && <p className="form-error">{save.error.message}</p>}
-        {save.isSuccess && <p className="test-result">Configuration saved.</p>}
+        {save.error && <p className="form-error" role="alert">{save.error.message}</p>}
+        {save.isSuccess && <p className="test-result" role="status">Configuration saved.</p>}
         <button className="button button-primary" disabled={save.isPending}><Save size={15} /> Save configuration</button>
       </form>
       <aside className="policy-panel">

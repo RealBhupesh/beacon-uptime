@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Footprints, Plus, Send, Trash2 } from "lucide-react";
+import { formatDistanceToNow } from "date-fns";
+import { Footprints, Pause, Play, Plus, Send, Trash2 } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { api, type SiteDetailData } from "../lib/api";
 import { StatusPill } from "./StatusPill";
@@ -35,6 +36,8 @@ export function JourneysTab({ siteId, journeys, sandboxHosts }: JourneysTabProps
   const [name, setName] = useState("");
   const [steps, setSteps] = useState<DraftStep[]>([emptyStep()]);
 
+  const refresh = () => queryClient.invalidateQueries();
+
   const create = useMutation({
     mutationFn: () => {
       const secrets: Record<string, string> = {};
@@ -61,12 +64,23 @@ export function JourneysTab({ siteId, journeys, sandboxHosts }: JourneysTabProps
     onSuccess: async () => {
       setName("");
       setSteps([emptyStep()]);
-      await queryClient.invalidateQueries({ queryKey: ["site", String(siteId)] });
+      await refresh();
     },
   });
   const test = useMutation({
     mutationFn: (journeyId: number) => api<{ state: string; message: string; durationMs: number }>(`/api/sites/${siteId}/journeys/${journeyId}/test`, { method: "POST" }),
+    onSuccess: refresh,
   });
+  const toggle = useMutation({
+    mutationFn: ({ id, enabled }: { id: number; enabled: boolean }) =>
+      api(`/api/sites/${siteId}/journeys/${id}/enabled`, { method: "PATCH", body: JSON.stringify({ enabled }) }),
+    onSuccess: refresh,
+  });
+  const remove = useMutation({
+    mutationFn: (id: number) => api(`/api/sites/${siteId}/journeys/${id}`, { method: "DELETE" }),
+    onSuccess: refresh,
+  });
+  const error = test.error ?? toggle.error ?? remove.error;
 
   function update(index: number, patch: Partial<DraftStep>) {
     setSteps((current) => current.map((step, stepIndex) => stepIndex === index ? { ...step, ...patch } : step));
@@ -102,28 +116,33 @@ export function JourneysTab({ siteId, journeys, sandboxHosts }: JourneysTabProps
                   {["fill", "select", "waitForUrl", "assertText", "assertUrl"].includes(step.type) && <label>{step.type === "fill" && step.secret ? "Secret value" : "Value"}<input type={step.type === "fill" && step.secret ? "password" : "text"} value={step.type === "fill" && step.secret ? step.secretValue : step.value} onChange={(event) => update(index, step.type === "fill" && step.secret ? { secretValue: event.target.value } : { value: event.target.value })} /></label>}
                   {step.type === "fill" && <label className="check-line compact-check"><input type="checkbox" checked={step.secret} onChange={(event) => update(index, { secret: event.target.checked })} /><span><strong>Encrypt this field</strong><small>Use for test cards, passwords, or tokens.</small></span></label>}
                 </div>
-                {steps.length > 1 && <button type="button" className="icon-button icon-danger" onClick={() => setSteps((current) => current.filter((_, itemIndex) => itemIndex !== index))}><Trash2 size={14} /></button>}
+                {steps.length > 1 && <button type="button" className="icon-button icon-danger" aria-label={`Remove step ${index + 1}`} onClick={() => setSteps((current) => current.filter((_, itemIndex) => itemIndex !== index))}><Trash2 size={14} /></button>}
               </article>
             ))}
           </div>
           <div className="builder-actions"><button type="button" className="button button-secondary" onClick={() => setSteps((current) => [...current, emptyStep()])}><Plus size={15} /> Add step</button><button className="button button-primary" disabled={create.isPending || sandboxHosts.length === 0}>Save journey</button></div>
-          {create.error && <p className="form-error">{create.error.message}</p>}
+          {create.error && <p className="form-error" role="alert">{create.error.message}</p>}
         </form>
 
         <section className="saved-panel">
-          <div className="panel-heading"><div><p className="eyebrow">Hourly runs</p><h2>{journeys.length} journeys</h2></div><Footprints size={22} /></div>
+          <div className="panel-heading"><div><p className="eyebrow">Hourly runs</p><h2>{journeys.length} {journeys.length === 1 ? "journey" : "journeys"}</h2></div><Footprints size={22} /></div>
           {journeys.length === 0 && <div className="compact-empty"><Footprints /><strong>No browser journeys</strong><p>Build a guided sandbox path to verify the experience behind your APIs.</p></div>}
           <div className="saved-list">
             {journeys.map((journey) => (
               <article className="saved-request" key={journey.id}>
-                <div><strong>{journey.name}</strong><code>{journey.steps.length} ordered steps · {journey.secretsConfigured ? "secrets configured" : "no secrets"}</code></div>
-                <StatusPill status={journey.currentStatus} />
-                <button className="button button-secondary" onClick={() => test.mutate(journey.id)}><Send size={14} /> Test now</button>
+                <div><strong>{journey.name}</strong><code>{journey.steps.length} ordered steps · {journey.secretsConfigured ? "secrets configured" : "no secrets"}{journey.lastRunAt ? ` · ran ${formatDistanceToNow(new Date(journey.lastRunAt), { addSuffix: true })}` : ""}</code></div>
+                <StatusPill status={journey.currentStatus} enabled={journey.enabled} />
+                {journey.currentStatus === "down" && journey.lastMessage && <p className="form-error saved-message">{journey.lastMessage}</p>}
+                <div className="saved-actions">
+                  <button className="button button-secondary" onClick={() => test.mutate(journey.id)} disabled={test.isPending}><Send size={14} /> {test.isPending && test.variables === journey.id ? "Running…" : "Test now"}</button>
+                  <button className="icon-button" onClick={() => toggle.mutate({ id: journey.id, enabled: !journey.enabled })} aria-label={`${journey.enabled ? "Pause" : "Resume"} ${journey.name}`}>{journey.enabled ? <Pause size={14} /> : <Play size={14} />}</button>
+                  <button className="icon-button icon-danger" onClick={() => window.confirm(`Delete ${journey.name} and its history?`) && remove.mutate(journey.id)} aria-label={`Delete ${journey.name}`}><Trash2 size={14} /></button>
+                </div>
               </article>
             ))}
           </div>
-          {test.data && <div className="test-result">{test.data.state} · {test.data.message} · {test.data.durationMs} ms</div>}
-          {test.error && <p className="form-error">{test.error.message}</p>}
+          {test.data && <div className="test-result" role="status">{test.data.state} · {test.data.message} · {test.data.durationMs} ms</div>}
+          {error && <p className="form-error" role="alert">{error.message}</p>}
         </section>
       </div>
     </div>

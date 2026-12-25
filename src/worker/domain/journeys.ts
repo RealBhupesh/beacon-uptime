@@ -25,7 +25,7 @@ function validateLocator(locator: JourneyLocator | undefined): JourneyLocator {
   if (!locator || !["role", "label", "text", "testId", "css"].includes(locator.strategy)) {
     throw new Error("Each interactive step requires a supported locator");
   }
-  if (!locator.value?.trim()) throw new Error("Each locator must include a value");
+  if (typeof locator.value !== "string" || !locator.value.trim()) throw new Error("Each locator must include a value");
   return { ...locator, value: locator.value.trim() };
 }
 
@@ -33,13 +33,22 @@ export function validateJourneyInput(
   input: JourneyInput,
   sandboxHosts: string[],
 ): Required<JourneyInput> {
-  const name = input.name?.trim();
+  const name = typeof input?.name === "string" ? input.name.trim() : "";
+  const secrets = input?.secrets ?? {};
+  if (
+    typeof secrets !== "object" ||
+    Array.isArray(secrets) ||
+    Object.values(secrets).some((value) => typeof value !== "string")
+  ) {
+    throw new Error("Journey secrets must be text values");
+  }
   if (!name || name.length > 80) throw new Error("Journey name is required and must be at most 80 characters");
   if (!Array.isArray(input.steps) || input.steps.length === 0 || input.steps.length > 30) {
     throw new Error("A journey requires between 1 and 30 steps");
   }
   const allowedHosts = new Set(sandboxHosts.map((host) => host.toLowerCase()));
   const steps = input.steps.map((step): JourneyStep => {
+    if (!step || typeof step !== "object") throw new Error("Unsupported journey step");
     switch (step.type) {
       case "navigate": {
         const url = normalizePublicUrl(step.url);
@@ -67,7 +76,15 @@ export function validateJourneyInput(
         throw new Error("Unsupported journey step");
     }
   });
-  return { name, steps, secrets: input.secrets ?? {} };
+  return { name, steps, secrets };
+}
+
+/** Clicks and redirects can leave the sandbox even though every configured URL is inside it. */
+export function isSandboxUrl(url: string, sandboxHosts: string[]): boolean {
+  if (url === "about:blank") return true;
+  if (!URL.canParse(url)) return false;
+  const { hostname, protocol } = new URL(url);
+  return ["http:", "https:"].includes(protocol) && sandboxHosts.includes(hostname.toLowerCase());
 }
 
 export function classifyJourneyFailure(

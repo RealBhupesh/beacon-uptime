@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import {
   createPasswordHash,
@@ -24,5 +25,15 @@ describe("session tokens", () => {
     await expect(verifySessionToken(token, "secret", new Date("2026-06-12T12:02:00.000Z"))).resolves.toBe(
       false,
     );
+  });
+
+  it("accepts the output of the password:hash script and the older $ separator", async () => {
+    const password = "a long smoke-test password";
+    const output = execFileSync("node", ["scripts/hash-password.mjs"], { input: `${password}\n`, encoding: "utf8" });
+    const hash = output.match(/pbkdf2\S+/)![0];
+    expect(hash).not.toContain("$");
+    await expect(verifyPassword(password, hash)).resolves.toBe(true);
+    await expect(verifyPassword(password, hash.replaceAll(":", "$"))).resolves.toBe(true);
+    await expect(verifyPassword("something else", hash)).resolves.toBe(false);
   });
 });
