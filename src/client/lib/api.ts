@@ -11,18 +11,25 @@ export interface SiteSummary {
   certificate_expires_at: string | null;
   certificate_warning_days: number;
   check_count: number;
-  down_count: number;
-  degraded_count: number;
-  uptime30d: number;
+  uptime30d: number | null;
+  recent_latency: number[];
 }
 
 export interface DashboardData {
   sites: SiteSummary[];
   summary: {
     total: number;
+    limit: number;
     healthy: number;
     activeIncidents: number;
-    averageLatency: number;
+    averageLatency: number | null;
+  };
+  system: {
+    lastRunAt: string | null;
+    schedulerHealthy: boolean;
+    emailConfigured: boolean;
+    encryptionConfigured: boolean;
+    warnings: Array<{ id: number; kind: string; message: string; occurredAt: string }>;
   };
 }
 
@@ -34,13 +41,6 @@ export interface SiteInput {
   discoveryEnabled: boolean;
 }
 
-export interface MonitorInput {
-  name: string;
-  url: string;
-  keyword: string;
-  certificateWarningDays: number;
-}
-
 export interface SiteDetailData {
   site: {
     id: number;
@@ -49,6 +49,7 @@ export interface SiteDetailData {
     enabled: boolean;
     currentStatus: HealthState;
     certificateExpiresAt: string | null;
+    certificateError: string | null;
     certificateWarningDays: number;
     sandboxHostsJson: string;
     discoveryEnabled: boolean;
@@ -89,6 +90,7 @@ export interface SiteDetailData {
   }>;
   incidents: Array<Record<string, unknown>>;
   warnings: Array<{ id: number; kind: string; message: string; occurredAt: string }>;
+  daily: Array<{ day: string; total: number; up: number }>;
   results: Array<{
     id: number;
     check_id: number;
@@ -104,6 +106,17 @@ export interface SiteDetailData {
   }>;
 }
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+export const isUnauthorized = (error: unknown) => error instanceof ApiError && error.status === 401;
+
 export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...options,
@@ -114,8 +127,14 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
-    const payload = (await response.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(payload?.error ?? `Request failed with HTTP ${response.status}`);
+    const payload = (await response.json().catch(() => null)) as
+      | { error?: string; fields?: Record<string, string[]> }
+      | null;
+    const details = Object.values(payload?.fields ?? {}).flat().join(". ");
+    throw new ApiError(
+      details || payload?.error || `Request failed with HTTP ${response.status}`,
+      response.status,
+    );
   }
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;

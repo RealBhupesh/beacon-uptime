@@ -8,6 +8,7 @@ const siteDetail = {
     enabled: true,
     currentStatus: "degraded",
     certificateExpiresAt: "2026-12-01T00:00:00.000Z",
+    certificateError: null,
     certificateWarningDays: 14,
     sandboxHostsJson: '["sandbox.example.com"]',
     discoveryEnabled: true,
@@ -50,6 +51,7 @@ const siteDetail = {
   journeys: [],
   incidents: [],
   warnings: [{ id: 1, kind: "queue", message: "One optional check was delayed", occurredAt: "2026-06-13T10:00:00.000Z" }],
+  daily: [{ day: new Date().toISOString().slice(0, 10), total: 400, up: 399 }],
   results: [
     { id: 1, check_id: 1, check_name: "Sandbox Store", check_kind: "primary", checked_at: "2026-06-13T10:00:00.000Z", manual: 0, state: "healthy", reason: "healthy", message: "Healthy", status_code: 200, latency_ms: 122 },
   ],
@@ -72,6 +74,7 @@ test("navigates the complete monitoring surface", async ({ page }) => {
 
   await expect(page.getByRole("heading", { name: "Sandbox Store" })).toBeVisible();
   await expect(page.getByText("Monitoring needs attention")).toBeVisible();
+  await expect(page.getByText("99.75%", { exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Endpoints" }).click();
   await expect(page.getByRole("heading", { name: "2 active signals" })).toBeVisible();

@@ -15,8 +15,9 @@ export function decideSiteIncident(
       ? { action: "open" }
       : { action: "join", incidentId: current.openIncidentId };
   }
+  // Degraded means every critical assertion passes, so the outage itself is over.
   if (
-    result.state === "healthy" &&
+    (result.state === "healthy" || result.state === "degraded") &&
     current.openIncidentId !== null &&
     current.activeCheckIds.includes(result.checkId)
   ) {

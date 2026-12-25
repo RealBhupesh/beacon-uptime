@@ -8,10 +8,12 @@ import {
   type DiscoveryCandidate,
   type RobotsRules,
 } from "../domain/discovery";
+import { discardBody, mapPool, readLimitedBody } from "../domain/http";
 import { assertAllowedRedirect, normalizePublicUrl, sameOrigin } from "../domain/targets";
 
-const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_REDIRECTS = 3;
+const REQUEST_TIMEOUT_MS = 8_000;
+const PROBE_CONCURRENCY = 5;
 const OPENAPI_PATHS = ["/openapi.json", "/swagger.json", "/api/openapi.json"];
 
 export interface DiscoveryRepository {
@@ -57,53 +59,45 @@ interface Runtime {
   fetch: typeof fetch;
 }
 
-async function readLimited(response: Response): Promise<string> {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (total < MAX_BODY_BYTES) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const remaining = MAX_BODY_BYTES - total;
-    chunks.push(value.byteLength > remaining ? value.slice(0, remaining) : value);
-    total += Math.min(value.byteLength, remaining);
-    if (value.byteLength > remaining) {
-      await reader.cancel();
-      break;
-    }
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(merged);
-}
-
 export class DiscoveryService {
   constructor(
     private readonly repository: DiscoveryRepository,
     private readonly runtime: Runtime,
   ) {}
 
-  private async fetchSource(url: string, primaryUrl: string): Promise<{ url: string; response: Response; body: string }> {
+  private async fetchSource(
+    url: string,
+    primaryUrl: string,
+    method = "GET",
+  ): Promise<{ url: string; response: Response; body: string }> {
     let current = normalizePublicUrl(url, primaryUrl);
     for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
       const response = await this.runtime.fetch(current, {
+        method,
+        cache: "no-store",
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         redirect: "manual",
         headers: { "user-agent": "Beacon-Uptime/1.0 (+endpoint-discovery)" },
       });
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get("location");
+        await discardBody(response);
         if (!location) throw new Error(`Redirect from ${current} did not include a location`);
         current = assertAllowedRedirect(current, location, { sameOriginOnly: true });
         continue;
       }
-      return { url: current, response, body: await readLimited(response) };
+      return { url: current, response, body: await readLimitedBody(response) };
     }
     throw new Error(`Too many redirects while fetching ${url}`);
+  }
+
+  /** An endpoint that already fails anonymously (401, 404, 405...) would only raise a false incident. */
+  private async respondsHealthily(url: string, method: string, primaryUrl: string): Promise<boolean> {
+    try {
+      return (await this.fetchSource(url, primaryUrl, method)).response.ok;
+    } catch {
+      return false;
+    }
   }
 
   async discover(site: { id: number; primaryUrl: string }): Promise<{
@@ -192,11 +186,20 @@ export class DiscoveryService {
           .filter((candidate) => candidate.decision === "active")
           .map((candidate) => `${candidate.method} ${candidate.normalizedUrl}`),
       );
+      // The primary check already covers this exact request.
+      active.add(`GET ${primary}`);
       let activated = 0;
-
-      for (const candidate of ranked) {
+      const reachable = await mapPool(ranked, PROBE_CONCURRENCY, async (candidate) => {
         const key = `${candidate.method} ${candidate.url}`;
-        const decision = suppressed.has(key) ? "suppressed" : "active";
+        return (
+          active.has(key) ||
+          (!suppressed.has(key) && (await this.respondsHealthily(candidate.url, candidate.method, primary)))
+        );
+      });
+
+      for (const [index, candidate] of ranked.entries()) {
+        const key = `${candidate.method} ${candidate.url}`;
+        const decision = suppressed.has(key) ? "suppressed" : reachable[index] ? "active" : "suggested";
         await this.repository.upsertDiscoveryCandidate({
           siteId: site.id,
           normalizedUrl: candidate.url,

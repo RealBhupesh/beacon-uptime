@@ -120,4 +120,24 @@ describe("DiscoveryService", () => {
     expect(repo.checks).toHaveLength(0);
     expect(result.activated).toBe(0);
   });
+
+  it("only suggests endpoints that fail anonymously and never follows destructive links", async () => {
+    const repo = repository();
+    const requested: string[] = [];
+    const service = new DiscoveryService(repo, {
+      fetch: vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        requested.push(url);
+        if (url.endsWith("/api/account")) return new Response("login first", { status: 401 });
+        if (url === "https://shop.example/") {
+          return new Response("<a href='/api/account'>A</a><a href='/logout'>L</a><a href='/cart?action=remove'>R</a><a href='/'>Home</a>");
+        }
+        return new Response("", { status: 404 });
+      }),
+    });
+    await service.discover({ id: 1, primaryUrl: "https://shop.example/" });
+    expect(repo.checks).toHaveLength(0);
+    expect(repo.candidates).toContainEqual(expect.objectContaining({ normalizedUrl: "https://shop.example/api/account", decision: "suggested" }));
+    expect(requested.some((url) => /logout|remove/.test(url))).toBe(false);
+  });
 });

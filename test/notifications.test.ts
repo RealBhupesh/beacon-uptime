@@ -77,4 +77,16 @@ describe("notifications", () => {
     });
     expect(failedRepo.updates.at(-1)).toMatchObject({ status: "failed" });
   });
+
+  it("treats transport errors as retryable but eventually gives up", async () => {
+    const repo = repository();
+    const service = new NotificationService(repo, { send: vi.fn().mockRejectedValue(new Error("socket closed")) });
+    const record = {
+      id: 1, siteId: 1, incidentId: 1, kind: "down" as const, idempotencyKey: "k", status: "retry" as const,
+      payloadJson: '{"subject":"s","text":"t"}', attempts: 0, createdAt: "",
+    };
+    await expect(service.deliver(record)).resolves.toBe("retry");
+    expect(repo.updates.at(-1)).toMatchObject({ lastError: "socket closed" });
+    await expect(service.deliver({ ...record, attempts: 9 })).resolves.toBe("failed");
+  });
 });

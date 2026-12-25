@@ -1,4 +1,4 @@
-import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const monitors = sqliteTable("monitors", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -76,6 +76,7 @@ export const sites = sqliteTable("sites", {
   certificateExpiresAt: text("certificate_expires_at"),
   lastCertificateCheckAt: text("last_certificate_check_at"),
   lastCertificateAlertAt: text("last_certificate_alert_at"),
+  certificateError: text("certificate_error"),
   sandboxHostsJson: text("sandbox_hosts_json").notNull().default("[]"),
   discoveryEnabled: integer("discovery_enabled", { mode: "boolean" }).notNull().default(true),
   createdAt: text("created_at").notNull(),
@@ -108,10 +109,7 @@ export const httpChecks = sqliteTable(
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
   },
-  (table) => [
-    index("http_checks_site_idx").on(table.siteId),
-    index("http_checks_due_idx").on(table.enabled, table.lastCheckedAt),
-  ],
+  (table) => [index("http_checks_site_idx").on(table.siteId)],
 );
 
 export const httpCheckSecrets = sqliteTable("http_check_secrets", {
@@ -319,3 +317,26 @@ export const operationalWarnings = sqliteTable(
   },
   (table) => [index("operational_warnings_site_time_idx").on(table.siteId, table.occurredAt)],
 );
+
+export const checkDailyStats = sqliteTable(
+  "check_daily_stats",
+  {
+    checkId: integer("check_id").notNull().references(() => httpChecks.id, { onDelete: "cascade" }),
+    day: text("day").notNull(),
+    total: integer("total").notNull().default(0),
+    up: integer("up").notNull().default(0),
+    latencyTotalMs: integer("latency_total_ms").notNull().default(0),
+  },
+  (table) => [primaryKey({ columns: [table.checkId, table.day] })],
+);
+
+export const systemState = sqliteTable("system_state", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+});
+
+export const loginAttempts = sqliteTable("login_attempts", {
+  client: text("client").primaryKey(),
+  attempts: integer("attempts").notNull(),
+  windowStartedAt: text("window_started_at").notNull(),
+});

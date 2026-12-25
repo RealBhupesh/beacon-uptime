@@ -10,10 +10,9 @@ export interface ScheduledCheck {
 }
 
 export interface MonitorQueueMessage {
-  kind: "http-shard" | "notification-retry";
+  kind: "http-shard";
   checkIds?: number[];
   scheduledAt: string;
-  notificationId?: number;
 }
 
 export interface SchedulerRepository {
@@ -27,6 +26,7 @@ export interface SchedulerRepository {
     occurredAt?: string,
   ): Promise<void>;
   deleteExpiredSiteData(cutoff: string, batchSize?: number): Promise<number>;
+  recordHeartbeat?(at: string): Promise<void>;
 }
 
 interface SchedulerRunners {
@@ -93,22 +93,36 @@ export class MonitorScheduler {
     }
   }
 
+  /** Runs once per clock hour. The lease is kept, so a missed minute 0 is caught up later. */
   async runHourly(now: Date): Promise<void> {
     const leaseKey = `scheduled-hour:${now.toISOString().slice(0, 13)}`;
-    const expiresAt = new Date(now.getTime() + 55 * 60_000).toISOString();
+    const expiresAt = new Date(now.getTime() + 2 * 60 * 60_000).toISOString();
     if (!(await this.repository.acquireLease(leaseKey, expiresAt))) return;
-    try {
-      await this.runners.runJourneys?.(now);
-      await this.runners.refreshTls?.(now);
-      await this.runners.deliverNotifications?.(now);
-      await this.repository.deleteExpiredSiteData(retentionCutoff(now).toISOString(), 500);
-    } finally {
-      await this.repository.releaseLease(leaseKey);
-    }
+    await this.step("journeys", () => this.runners.runJourneys?.(now));
+    await this.step("retention", () =>
+      this.repository.deleteExpiredSiteData(retentionCutoff(now).toISOString()),
+    );
   }
 
+  /** Every stage is isolated: a failing browser run must never stop alerts from being sent. */
   async runScheduled(now: Date): Promise<void> {
-    await this.runMinute(now);
-    if (now.getUTCMinutes() === 0) await this.runHourly(now);
+    await this.step("checks", async () => {
+      await this.runMinute(now);
+      // Only a completed pass counts as alive; /api/health reports the age of this timestamp.
+      await this.repository.recordHeartbeat?.(now.toISOString());
+    });
+    await this.step("notifications", () => this.runners.deliverNotifications?.(now));
+    await this.step("tls", () => this.runners.refreshTls?.(now));
+    await this.step("hourly", () => this.runHourly(now));
+    // Hourly work can open incidents of its own.
+    await this.step("notifications", () => this.runners.deliverNotifications?.(now));
+  }
+
+  private async step(name: string, task: () => Promise<unknown> | undefined): Promise<void> {
+    try {
+      await task();
+    } catch (error) {
+      console.error("Scheduled stage failed", { stage: name, error: String(error) });
+    }
   }
 }

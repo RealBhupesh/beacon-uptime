@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { MAX_BODY_BYTES } from "./http";
 import { normalizePublicUrl } from "./targets";
 
 export type HttpMethod = "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -21,7 +23,7 @@ export interface ApiCheckInput {
   secretHeaders?: Array<{ name: string; value: string }>;
   auth?: ApiAuth;
   body?: string | null;
-  bodyType?: "json" | "text" | "form";
+  bodyType?: "json" | "text" | "form" | null;
   sandboxConfirmed?: boolean;
   assertions?: ApiAssertion[];
 }
@@ -54,35 +56,87 @@ export interface ApiEvaluation {
 
 const SAFE_METHODS = new Set<HttpMethod>(["GET", "HEAD", "OPTIONS"]);
 const METHODS = new Set<HttpMethod>(["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]);
-const MAX_BODY_BYTES = 1024 * 1024;
 const SENSITIVE_KEYS = /authorization|password|passwd|token|secret|api[-_]?key|cookie/i;
 
-export function validateApiCheckInput(input: ApiCheckInput): ValidatedApiCheck {
-  const name = input.name?.trim();
-  if (!name || name.length > 80) throw new Error("Check name is required and must be at most 80 characters");
+const headerSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .regex(/^[!#$%&'*+.^_`|~0-9a-z-]+$/i, "Headers must have valid single-line names and values"),
+  value: z.string().max(8192).regex(/^[^\r\n\0]*$/, "Headers must have valid single-line names and values"),
+});
+
+// Stored definitions are replayed by the scheduler every minute, so malformed shapes must stop here.
+const apiCheckSchema = z.object({
+  name: z.string().trim().min(1, "Check name is required").max(80, "Check name must be at most 80 characters"),
+  url: z.string().max(2048),
+  method: z.string().optional(),
+  headers: z.array(headerSchema).max(30).optional(),
+  secretHeaders: z.array(headerSchema).max(30).optional(),
+  auth: z
+    .discriminatedUnion("type", [
+      z.object({ type: z.literal("none") }),
+      z.object({ type: z.literal("bearer"), token: z.string().min(1).max(8192).regex(/^[\x20-\x7e]+$/) }),
+      z.object({ type: z.literal("basic"), username: z.string().max(1024), password: z.string().max(1024) }),
+    ])
+    .optional(),
+  body: z.string().max(64 * 1024).nullish(),
+  bodyType: z.enum(["json", "text", "form"]).nullish(),
+  sandboxConfirmed: z.boolean().optional(),
+  assertions: z
+    .array(
+      z.discriminatedUnion("type", [
+        z.object({
+          type: z.literal("status"),
+          min: z.number().int().min(100).max(599),
+          max: z.number().int().min(100).max(599),
+          critical: z.boolean(),
+        }),
+        z.object({ type: z.literal("latency"), maxMs: z.number().int().min(1).max(60_000), critical: z.boolean() }),
+        z.object({
+          type: z.literal("header"),
+          name: headerSchema.shape.name,
+          value: z.string().max(1024).optional(),
+          critical: z.boolean(),
+        }),
+        z.object({ type: z.literal("text"), value: z.string().min(1).max(500), critical: z.boolean() }),
+        z.object({
+          type: z.literal("json"),
+          path: z.string().min(1).max(200),
+          value: z.json(),
+          critical: z.boolean(),
+        }),
+      ]),
+    )
+    .min(1, "At least one assertion is required")
+    .max(20)
+    .optional(),
+});
+
+export function validateApiCheckInput(raw: ApiCheckInput): ValidatedApiCheck {
+  const parsed = apiCheckSchema.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const field = issue.path.join(".");
+    throw new Error(field ? `${field}: ${issue.message}` : issue.message);
+  }
+  const input = parsed.data;
   const method = (input.method ?? "GET").toUpperCase() as HttpMethod;
   if (!METHODS.has(method)) throw new Error("Unsupported HTTP method");
   if (!SAFE_METHODS.has(method) && !input.sandboxConfirmed) {
     throw new Error("Mutating API checks require sandbox confirmation");
   }
 
-  const headers = input.headers ?? [];
-  const secretHeaders = input.secretHeaders ?? [];
-  for (const header of [...headers, ...secretHeaders]) {
-    if (!header.name.trim() || /[\r\n]/.test(header.name + header.value)) {
-      throw new Error("Headers must have valid single-line names and values");
-    }
-  }
-
   return {
-    ...input,
-    name,
+    name: input.name,
     url: normalizePublicUrl(input.url),
     method,
     sandboxConfirmed: Boolean(input.sandboxConfirmed),
     auth: input.auth ?? { type: "none" },
-    headers,
-    secretHeaders,
+    headers: input.headers ?? [],
+    secretHeaders: input.secretHeaders ?? [],
+    body: input.body ?? null,
+    bodyType: input.bodyType ?? null,
     assertions: input.assertions ?? [{ type: "status", min: 200, max: 399, critical: true }],
   };
 }

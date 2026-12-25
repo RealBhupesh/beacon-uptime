@@ -1,6 +1,8 @@
 import type { BrowserWorker, Locator, Page } from "@cloudflare/playwright";
+import { redactSensitive } from "../domain/api-checks";
 import {
   classifyJourneyFailure,
+  isSandboxUrl,
   type JourneyLocator,
   type JourneyStep,
 } from "../domain/journeys";
@@ -17,6 +19,7 @@ export interface JourneyPage {
   assertText(value: string): Promise<void>;
   assertVisible(locator: JourneyLocator): Promise<void>;
   assertUrl(value: string): Promise<void>;
+  currentUrl?(): string;
   close(): Promise<void>;
 }
 
@@ -104,6 +107,10 @@ export class JourneyRunner {
           for (let index = 0; index < journey.steps.length; index += 1) {
             failedStep = index;
             await executeStep(page!, journey.steps[index], journey.secrets);
+            const url = page!.currentUrl?.();
+            if (url && !isSandboxUrl(url, journey.sandboxHosts)) {
+              throw new Error(`Journey left the sandbox for ${new URL(url).hostname || url}`);
+            }
           }
         })(),
         new Promise<never>((_resolve, reject) => {
@@ -132,7 +139,8 @@ export class JourneyRunner {
         runKey: options.runKey,
         manual: options.manual,
         state: failure.state,
-        message: failure.message,
+        // Playwright call logs quote the values passed to fill().
+        message: redactSensitive(failure.message, Object.values(journey.secrets)).slice(0, 1000),
         failedStep: failure.failedStep,
         durationMs: Math.max(0, (this.runtime.now?.() ?? Date.now()) - started),
         artifactUrl: null,
@@ -169,12 +177,34 @@ function playwrightLocator(page: Page, locator: JourneyLocator): Locator {
   }
 }
 
-export async function openCloudflareJourneyPage(binding: BrowserWorker): Promise<JourneyPage> {
+export async function openCloudflareJourneyPage(
+  binding: BrowserWorker,
+  sandboxHosts: string[],
+): Promise<JourneyPage> {
   const { launch } = await import("@cloudflare/playwright");
   const browser = await launch(binding);
-  const page = await browser.newPage();
-  page.setDefaultTimeout(10_000);
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(10_000);
+    // Embedded third-party frames (payment fields) are fine; the page itself must stay in the sandbox.
+    await page.route("**/*", async (route) => {
+      const request = route.request();
+      const leaves =
+        request.isNavigationRequest() &&
+        request.frame() === page.mainFrame() &&
+        !isSandboxUrl(request.url(), sandboxHosts);
+      await (leaves ? route.abort("blockedbyclient") : route.continue());
+    });
+    return journeyPage(page, () => browser.close());
+  } catch (error) {
+    await browser.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+function journeyPage(page: Page, close: () => Promise<void>): JourneyPage {
   return {
+    currentUrl: () => page.url(),
     navigate: async (url) => {
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
     },
@@ -202,8 +232,6 @@ export async function openCloudflareJourneyPage(binding: BrowserWorker): Promise
     assertUrl: async (value) => {
       if (!page.url().includes(value)) throw new Error(`Expected URL to include "${value}"`);
     },
-    close: async () => {
-      await browser.close();
-    },
+    close,
   };
 }

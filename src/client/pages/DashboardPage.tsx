@@ -1,15 +1,37 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, Bell, Clock3, Gauge, LogOut, Plus, Radio, ShieldCheck } from "lucide-react";
+import { Activity, BellRing, Clock3, Gauge, LogOut, Plus, Radio, ShieldCheck, TriangleAlert } from "lucide-react";
 import { Link } from "react-router-dom";
 import { formatDistanceToNow } from "date-fns";
 import { useState } from "react";
 import { api, type DashboardData, type SiteInput } from "../lib/api";
+import { formatUptime } from "../lib/format";
 import { SiteDialog } from "../components/SiteDialog";
 import { Sparkline } from "../components/Sparkline";
 import { StatusPill } from "../components/StatusPill";
 
 interface DashboardPageProps {
   onLogout(): Promise<void>;
+}
+
+function systemProblems(system: DashboardData["system"]) {
+  // Undelivered alerts are implied by the "email is off" notice below.
+  const relevant = system.warnings.filter((warning) => system.emailConfigured || warning.kind !== "alert_delivery");
+  const problems = relevant.map((warning) => ({ title: "Monitoring needs attention", detail: warning.message }));
+  if (!system.schedulerHealthy) {
+    problems.unshift({
+      title: "Checks are not running",
+      detail: system.lastRunAt
+        ? `The last completed run was ${formatDistanceToNow(new Date(system.lastRunAt), { addSuffix: true })}. Statuses below may be out of date.`
+        : "No scheduled run has completed yet. Right after a deployment this resolves within a few minutes.",
+    });
+  }
+  if (!system.emailConfigured) {
+    problems.push({
+      title: "Email alerts are off",
+      detail: "Set RESEND_API_KEY, ALERT_EMAIL and ALERT_FROM on the Worker to be notified about outages.",
+    });
+  }
+  return problems;
 }
 
 export function DashboardPage({ onLogout }: DashboardPageProps) {
@@ -25,9 +47,6 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
     onSuccess: async () => {
       setDialogOpen(false);
       await queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      window.setTimeout(() => {
-        void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      }, 1_500);
     },
   });
   const toggleSite = useMutation({
@@ -36,7 +55,19 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
   });
 
+  const testAlert = useMutation({
+    mutationFn: () => api("/api/notifications/test", { method: "POST" }),
+  });
+
   const data = dashboard.data;
+  const limit = data?.summary.limit ?? 10;
+  const full = (data?.sites.length ?? 0) >= limit;
+  const problems = data ? systemProblems(data.system) : [];
+  const actionError = toggleSite.error ?? testAlert.error;
+  const openDialog = () => {
+    createSite.reset();
+    setDialogOpen(true);
+  };
 
   return (
     <div className="app-shell">
@@ -44,12 +75,15 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
         <div className="brand-lockup"><span className="brand-mark"><Activity size={20} /></span><span>Beacon</span></div>
         <nav className="topbar-nav" aria-label="Workspace">
           <span className="nav-active">Overview</span>
-          <span>Incidents</span>
         </nav>
         <div className="topbar-actions">
-          <span className="live-indicator"><i /> Checking every minute</span>
-          <button className="icon-button" aria-label="Notifications"><Bell size={17} /></button>
-          <button className="icon-button" onClick={onLogout} aria-label="Log out"><LogOut size={18} /></button>
+          {data && (
+            <span className={`live-indicator ${data.system.schedulerHealthy ? "" : "live-stalled"}`}>
+              <i /> {data.system.schedulerHealthy ? "Checking every minute" : "Checks not running"}
+            </span>
+          )}
+          <button className="icon-button" onClick={() => testAlert.mutate()} disabled={testAlert.isPending} aria-label="Send a test alert" title="Send a test alert"><BellRing size={17} /></button>
+          <button className="icon-button" onClick={onLogout} aria-label="Log out" title="Log out"><LogOut size={18} /></button>
         </div>
       </header>
 
@@ -60,55 +94,68 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
             <h1>Infrastructure,<br />clearly monitored.</h1>
             <p>Live availability, response time, and incidents across every endpoint in your watchlist.</p>
           </div>
-          <button className="button button-primary" onClick={() => setDialogOpen(true)}><Plus size={17} /> Add site</button>
+          <button className="button button-primary" onClick={openDialog} disabled={full} title={full ? `The ${limit}-site limit is reached` : undefined}><Plus size={17} /> Add site</button>
         </section>
 
+        {problems.map((problem) => (
+          <section className="warning-strip" key={problem.detail} role="status">
+            <TriangleAlert size={18} />
+            <div><strong>{problem.title}</strong><span>{problem.detail}</span></div>
+          </section>
+        ))}
+        {actionError && <p className="form-error action-message" role="alert">{actionError.message}</p>}
+        {testAlert.isSuccess && <p className="test-result action-message" role="status">Test alert sent. Check your inbox.</p>}
+
         <section className="metric-grid" aria-label="Monitoring summary">
-          <article className="metric-card metric-card-primary"><Radio /><span>Total sites</span><strong>{data?.summary.total ?? "—"}</strong><small>of 10 available</small></article>
-          <article className="metric-card"><ShieldCheck /><span>Operational</span><strong>{data?.summary.healthy ?? "—"}</strong><small>all enabled checks healthy</small></article>
-          <article className="metric-card"><Gauge /><span>Avg. latency</span><strong>{data ? `${data.summary.averageLatency}` : "—"}<em>ms</em></strong><small>latest observations</small></article>
+          <article className="metric-card metric-card-primary"><Radio /><span>Total sites</span><strong>{data?.summary.total ?? "—"}</strong><small>of {limit} available</small></article>
+          <article className="metric-card"><ShieldCheck /><span>Operational</span><strong>{data?.summary.healthy ?? "—"}</strong><small>every enabled check healthy</small></article>
+          <article className="metric-card"><Gauge /><span>Avg. latency</span><strong>{data?.summary.averageLatency ?? "—"}<em>ms</em></strong><small>latest observations</small></article>
           <article className={`metric-card ${data?.summary.activeIncidents ? "metric-card-alert" : ""}`}><Clock3 /><span>Active incidents</span><strong>{data?.summary.activeIncidents ?? "—"}</strong><small>{data?.summary.activeIncidents ? "needs attention" : "all clear"}</small></article>
         </section>
 
         <section className="monitor-section">
           <div className="section-heading">
             <div><p className="eyebrow">Watchlist</p><h2>Your sites</h2></div>
-            <span>{data?.sites.length ?? 0} / 10 configured</span>
+            <span>{data?.sites.length ?? 0} / {limit} configured</span>
           </div>
 
           {dashboard.isLoading && <div className="empty-state">Listening for signals...</div>}
-          {dashboard.error && <div className="empty-state error-state">{dashboard.error.message}</div>}
+          {dashboard.error && !data && <div className="empty-state error-state" role="alert">{dashboard.error.message}</div>}
+          {dashboard.error && data && <p className="form-error action-message" role="alert">Could not refresh: {dashboard.error.message}</p>}
           {data?.sites.length === 0 && (
             <div className="empty-state">
               <Radio size={30} />
               <h3>No signals yet</h3>
               <p>Add a site and Beacon will check it immediately, discover its public surface, then watch every enabled endpoint.</p>
-              <button className="button button-primary" onClick={() => setDialogOpen(true)}>Add first site</button>
+              <button className="button button-primary" onClick={openDialog}>Add first site</button>
             </div>
           )}
 
           <div className="monitor-grid">
             {data?.sites.map((site) => (
-              <article className={`monitor-card monitor-${site.current_status}`} key={site.id}>
+              <article className={`monitor-card ${site.enabled && site.current_status === "down" ? "monitor-down" : ""}`} key={site.id}>
                 <div className="monitor-card-head">
-                  <StatusPill status={site.current_status} />
+                  <StatusPill status={site.current_status} enabled={Boolean(site.enabled)} />
                   <button
                     className={`toggle ${site.enabled ? "toggle-on" : ""}`}
                     onClick={() => toggleSite.mutate({ id: site.id, enabled: !site.enabled })}
-                    aria-label={`${site.enabled ? "Pause" : "Resume"} ${site.name}`}
+                    disabled={toggleSite.isPending}
+                    role="switch"
+                    aria-checked={Boolean(site.enabled)}
+                    aria-label={`Monitor ${site.name}`}
                   ><span /></button>
                 </div>
                 <Link to={`/monitors/${site.id}`} className="monitor-main">
-                  <p className="monitor-host">{new URL(site.primary_url).hostname} · {site.check_count} checks</p>
+                  <p className="monitor-host">{new URL(site.primary_url).hostname} · {site.check_count} {site.check_count === 1 ? "check" : "checks"}</p>
                   <h3>{site.name}</h3>
-                  <Sparkline seed={site.average_latency_ms || 120} status={site.current_status === "healthy" ? "up" : site.current_status === "down" ? "down" : "unknown"} />
+                  <Sparkline values={site.recent_latency} status={site.enabled ? site.current_status : "unknown"} />
                   <div className="monitor-stats">
-                    <span><small>30-day uptime</small><strong>{Number(site.uptime30d).toFixed(2)}%</strong></span>
-                    <span><small>Avg. response</small><strong>{site.average_latency_ms ?? "—"} ms</strong></span>
+                    <span><small>30-day uptime</small><strong>{site.uptime30d === null ? "—" : `${formatUptime(site.uptime30d)}%`}</strong></span>
+                    <span><small>Avg. response</small><strong>{site.average_latency_ms === null ? "—" : `${site.average_latency_ms} ms`}</strong></span>
                   </div>
                   <footer>
                     <span>{site.last_checked_at ? `Checked ${formatDistanceToNow(new Date(site.last_checked_at), { addSuffix: true })}` : "Waiting for first check"}</span>
-                    <span>Open surface →</span>
+                    <span>View details →</span>
                   </footer>
                 </Link>
               </article>
@@ -122,9 +169,7 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
           busy={createSite.isPending}
           error={createSite.error?.message}
           onClose={() => setDialogOpen(false)}
-          onSubmit={async (input) => {
-            await createSite.mutateAsync(input);
-          }}
+          onSubmit={(input) => createSite.mutate(input)}
         />
       )}
     </div>

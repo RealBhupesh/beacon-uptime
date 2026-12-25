@@ -65,12 +65,30 @@ describe("MonitorScheduler", () => {
   it("runs journey and retention maintenance on the hourly boundary", async () => {
     const repo = repository(0);
     const runJourneys = vi.fn().mockResolvedValue(undefined);
-    const refreshTls = vi.fn().mockResolvedValue(undefined);
-    const scheduler = new MonitorScheduler(repo, { runChecks: vi.fn(), runJourneys, refreshTls });
+    const scheduler = new MonitorScheduler(repo, { runChecks: vi.fn(), runJourneys });
     await scheduler.runHourly(new Date("2026-06-13T10:00:00.000Z"));
     expect(runJourneys).toHaveBeenCalled();
-    expect(refreshTls).toHaveBeenCalled();
     expect(repo.cleaned).toBe(1);
+  });
+
+  it("isolates stages so a failure never blocks alert delivery", async () => {
+    const repo = repository(1);
+    repo.recordHeartbeat = vi.fn();
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const deliverNotifications = vi.fn().mockResolvedValue(undefined);
+    const failing = vi.fn().mockRejectedValue(new Error("boom"));
+    const scheduler = new MonitorScheduler(repo, {
+      runChecks: failing,
+      runJourneys: failing,
+      refreshTls: failing,
+      deliverNotifications,
+    });
+    await expect(scheduler.runScheduled(new Date("2026-06-13T10:07:00.000Z"))).resolves.toBeUndefined();
+    expect(deliverNotifications).toHaveBeenCalled();
+    expect(repo.cleaned).toBe(1);
+    // A pass that did not complete must not look alive to /api/health.
+    expect(repo.recordHeartbeat).not.toHaveBeenCalled();
+    error.mockRestore();
   });
 
   it("uses deterministic scheduled run keys", () => {

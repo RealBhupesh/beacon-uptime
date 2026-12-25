@@ -1,7 +1,8 @@
-import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
+import { LimitError } from "../domain/errors";
 import {
-  checks,
+  checkDailyStats,
   discoveryCandidates,
   discoveryRuns,
   httpCheckResults,
@@ -10,98 +11,32 @@ import {
   incidentChecks,
   incidentJourneys,
   incidentEvents,
-  incidents,
   journeyResults,
   journeySecrets,
   journeySteps,
   journeys,
   leases,
-  monitors,
   notifications,
   operationalWarnings,
   siteIncidents,
   sites,
+  systemState,
 } from "./schema";
-import type { CheckResult, MonitorRecord, RunnerRepository } from "../services/monitor-runner";
 
-export class D1Repository implements RunnerRepository {
+export const MAX_SITES = 10;
+export const MAX_ENABLED_CHECKS = 110;
+const RECENT_RESULTS = 500;
+const WARNING_TTL_MS = 24 * 60 * 60_000;
+
+function dayOffset(days: number, now = Date.now()): string {
+  return new Date(now - days * 24 * 60 * 60_000).toISOString().slice(0, 10);
+}
+
+export class D1Repository {
   private readonly db;
 
   constructor(private readonly binding: D1Database) {
     this.db = drizzle(binding);
-  }
-
-  async listEnabledMonitors(): Promise<MonitorRecord[]> {
-    const rows = await this.db
-      .select({
-        id: monitors.id,
-        name: monitors.name,
-        url: monitors.url,
-        keyword: monitors.keyword,
-        certificateWarningDays: monitors.certificateWarningDays,
-        currentStatus: monitors.currentStatus,
-        lastCertificateCheckAt: monitors.lastCertificateCheckAt,
-        certificateExpiresAt: monitors.certificateExpiresAt,
-        lastCertificateAlertAt: monitors.lastCertificateAlertAt,
-        openIncidentId: incidents.id,
-      })
-      .from(monitors)
-      .leftJoin(incidents, and(eq(incidents.monitorId, monitors.id), isNull(incidents.closedAt)))
-      .where(eq(monitors.enabled, true))
-      .limit(10);
-
-    return rows;
-  }
-
-  async recordCheck(result: CheckResult): Promise<void> {
-    await this.db.batch([
-      this.db.insert(checks).values(result),
-      this.db
-        .update(monitors)
-        .set({
-          currentStatus: result.ok ? "up" : "down",
-          lastCheckedAt: result.checkedAt,
-          lastLatencyMs: result.latencyMs,
-          lastReason: result.reason,
-          updatedAt: result.checkedAt,
-        })
-        .where(eq(monitors.id, result.monitorId)),
-    ]);
-  }
-
-  async openIncident(monitor: MonitorRecord, result: CheckResult): Promise<number> {
-    const inserted = await this.db
-      .insert(incidents)
-      .values({
-        monitorId: monitor.id,
-        openedAt: result.checkedAt,
-        cause: result.reason,
-        openingMessage: result.message,
-      })
-      .returning({ id: incidents.id });
-    return inserted[0].id;
-  }
-
-  async closeIncident(monitor: MonitorRecord, result: CheckResult): Promise<void> {
-    if (monitor.openIncidentId === null) return;
-    await this.db
-      .update(incidents)
-      .set({ closedAt: result.checkedAt })
-      .where(eq(incidents.id, monitor.openIncidentId));
-  }
-
-  async updateCertificate(monitorId: number, expiresAt: string | null, checkedAt: string): Promise<void> {
-    await this.db
-      .update(monitors)
-      .set({ certificateExpiresAt: expiresAt, lastCertificateCheckAt: checkedAt, updatedAt: checkedAt })
-      .where(eq(monitors.id, monitorId));
-  }
-
-  async markCertificateAlert(monitorId: number, sentAt: string): Promise<void> {
-    await this.db
-      .update(monitors)
-      .set({ lastCertificateAlertAt: sentAt, updatedAt: sentAt })
-      .where(eq(monitors.id, monitorId));
   }
 
   async acquireLease(key: string, expiresAt: string): Promise<boolean> {
@@ -121,94 +56,87 @@ export class D1Repository implements RunnerRepository {
     await this.db.delete(leases).where(eq(leases.key, key));
   }
 
-  async deleteExpiredChecks(cutoff: string): Promise<number> {
-    const result = await this.db.delete(checks).where(lt(checks.checkedAt, cutoff));
-    return result.meta.changes ?? 0;
+  async recordHeartbeat(at: string): Promise<void> {
+    await this.db
+      .insert(systemState)
+      .values({ key: "scheduler_heartbeat", value: at })
+      .onConflictDoUpdate({ target: systemState.key, set: { value: at } });
   }
 
-  async getMonitor(id: number) {
-    return this.db.select().from(monitors).where(eq(monitors.id, id)).get();
+  async getHeartbeat(): Promise<string | null> {
+    const row = await this.db
+      .select()
+      .from(systemState)
+      .where(eq(systemState.key, "scheduler_heartbeat"))
+      .get();
+    return row?.value ?? null;
   }
 
-  async createMonitor(input: {
-    name: string;
-    url: string;
-    keyword: string | null;
-    certificateWarningDays: number;
-  }) {
-    const now = new Date().toISOString();
-    const existing = await this.db.select({ count: sql<number>`count(*)` }).from(monitors).get();
-    if ((existing?.count ?? 0) >= 10) throw new Error("Monitor limit reached");
-    const rows = await this.db
-      .insert(monitors)
-      .values({ ...input, createdAt: now, updatedAt: now })
-      .returning();
-    return rows[0];
-  }
-
-  async updateMonitor(id: number, input: Partial<typeof monitors.$inferInsert>) {
-    const rows = await this.db
-      .update(monitors)
-      .set({ ...input, updatedAt: new Date().toISOString() })
-      .where(eq(monitors.id, id))
-      .returning();
-    return rows[0];
-  }
-
-  async deleteMonitor(id: number): Promise<void> {
-    await this.db.delete(monitors).where(eq(monitors.id, id));
-  }
-
-  async dashboard() {
-    const monitorRows = await this.binding
+  /** Atomically counts an attempt; returns seconds to wait when the client is over the limit. */
+  async consumeLoginAttempt(
+    client: string,
+    options: { limit: number; windowMs: number; now?: Date },
+  ): Promise<number> {
+    const now = options.now ?? new Date();
+    const windowFloor = new Date(now.getTime() - options.windowMs).toISOString();
+    const row = await this.binding
       .prepare(
-        `SELECT m.*,
-          COALESCE(ROUND(100.0 * SUM(CASE WHEN c.ok = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(c.id), 0), 2), 0) AS uptime30d
-         FROM monitors m
-         LEFT JOIN checks c ON c.monitor_id = m.id AND c.checked_at >= datetime('now', '-30 days')
-         GROUP BY m.id
-         ORDER BY CASE m.current_status WHEN 'down' THEN 0 WHEN 'unknown' THEN 1 ELSE 2 END, m.name`,
+        `INSERT INTO login_attempts (client, attempts, window_started_at) VALUES (?1, 1, ?2)
+         ON CONFLICT(client) DO UPDATE SET
+           attempts = CASE WHEN window_started_at <= ?3 THEN 1 ELSE attempts + 1 END,
+           window_started_at = CASE WHEN window_started_at <= ?3 THEN ?2 ELSE window_started_at END
+         RETURNING attempts, window_started_at`,
       )
-      .all();
-    return monitorRows.results;
+      .bind(client, now.toISOString(), windowFloor)
+      .first<{ attempts: number; window_started_at: string }>();
+    if (!row || row.attempts <= options.limit) return 0;
+    const resetsAt = new Date(row.window_started_at).getTime() + options.windowMs;
+    return Math.max(1, Math.ceil((resetsAt - now.getTime()) / 1000));
   }
 
-  async history(id: number) {
-    const checkRows = await this.db
-      .select()
-      .from(checks)
-      .where(eq(checks.monitorId, id))
-      .orderBy(desc(checks.checkedAt))
-      .limit(500);
-    const incidentRows = await this.db
-      .select()
-      .from(incidents)
-      .where(eq(incidents.monitorId, id))
-      .orderBy(desc(incidents.openedAt))
-      .limit(100);
-    return { checks: checkRows, incidents: incidentRows };
+  async clearLoginAttempts(client: string): Promise<void> {
+    await this.binding.prepare("DELETE FROM login_attempts WHERE client = ?1").bind(client).run();
   }
 
   async listSites() {
-    const rows = await this.binding
-      .prepare(
-        `SELECT s.*,
-          COUNT(DISTINCT hc.id) AS check_count,
-          COUNT(DISTINCT CASE WHEN hc.current_status = 'down' THEN hc.id END) AS down_count,
-          COUNT(DISTINCT CASE WHEN hc.current_status = 'degraded' THEN hc.id END) AS degraded_count,
-          MAX(hc.last_checked_at) AS last_checked_at,
-          CAST(AVG(CASE WHEN hc.last_latency_ms IS NOT NULL THEN hc.last_latency_ms END) AS INTEGER) AS average_latency_ms,
-          COALESCE(ROUND(100.0 * SUM(CASE WHEN r.state IN ('healthy','degraded') THEN 1 ELSE 0 END) /
-            NULLIF(COUNT(r.id), 0), 2), 0) AS uptime30d
-         FROM sites s
-         LEFT JOIN http_checks hc ON hc.site_id = s.id
-         LEFT JOIN http_check_results r ON r.check_id = hc.id
-           AND r.manual = 0 AND r.checked_at >= datetime('now', '-30 days')
-         GROUP BY s.id
-         ORDER BY CASE s.current_status WHEN 'down' THEN 0 WHEN 'degraded' THEN 1 WHEN 'unknown' THEN 2 ELSE 3 END, s.name`,
-      )
-      .all();
-    return rows.results;
+    const [siteRows, latencyRows] = await this.binding.batch<Record<string, unknown>>([
+      this.binding
+        .prepare(
+          `SELECT s.*, hc.check_count, hc.last_checked_at, hc.average_latency_ms, stats.uptime30d
+           FROM sites s
+           LEFT JOIN (
+             SELECT site_id, SUM(enabled) AS check_count, MAX(last_checked_at) AS last_checked_at,
+               CAST(ROUND(AVG(CASE WHEN enabled = 1 AND current_status IN ('healthy', 'degraded') THEN last_latency_ms END)) AS INTEGER) AS average_latency_ms
+             FROM http_checks GROUP BY site_id
+           ) hc ON hc.site_id = s.id
+           LEFT JOIN (
+             SELECT c.site_id, 100.0 * SUM(d.up) / NULLIF(SUM(d.total), 0) AS uptime30d
+             FROM check_daily_stats d JOIN http_checks c ON c.id = d.check_id
+             WHERE d.day > ?1 GROUP BY c.site_id
+           ) stats ON stats.site_id = s.id
+           ORDER BY CASE s.current_status WHEN 'down' THEN 0 WHEN 'degraded' THEN 1 WHEN 'unknown' THEN 2 ELSE 3 END, s.name`,
+        )
+        .bind(dayOffset(30)),
+      this.binding.prepare(
+        `SELECT c.site_id, r.latency_ms, r.checked_at
+         FROM http_checks c
+         JOIN http_check_results r ON r.id IN (
+           SELECT id FROM http_check_results
+           WHERE check_id = c.id AND manual = 0 ORDER BY checked_at DESC LIMIT 30
+         )
+         WHERE c.kind = 'primary' ORDER BY r.checked_at`,
+      ),
+    ]);
+    return siteRows.results.map((site) => ({
+      ...site,
+      recent_latency: latencyRows.results
+        .filter((row) => row.site_id === site.id)
+        .map((row) => Number(row.latency_ms)),
+    }));
+  }
+
+  async getSite(id: number) {
+    return this.db.select().from(sites).where(eq(sites.id, id)).get();
   }
 
   async getSiteDetail(id: number) {
@@ -256,20 +184,43 @@ export class D1Repository implements RunnerRepository {
       this.db
         .select()
         .from(operationalWarnings)
-        .where(and(eq(operationalWarnings.siteId, id), isNull(operationalWarnings.resolvedAt)))
+        .where(
+          and(
+            eq(operationalWarnings.siteId, id),
+            isNull(operationalWarnings.resolvedAt),
+            gte(operationalWarnings.occurredAt, new Date(Date.now() - WARNING_TTL_MS).toISOString()),
+          ),
+        )
         .orderBy(desc(operationalWarnings.occurredAt)),
     ]);
-    const recentResults = await this.binding
-      .prepare(
-        `SELECT r.*, hc.name AS check_name, hc.kind AS check_kind
-         FROM http_check_results r
-         JOIN http_checks hc ON hc.id = r.check_id
-         WHERE hc.site_id = ?1
-         ORDER BY r.checked_at DESC
-         LIMIT 500`,
+    // One bounded index range per check keeps this cheap no matter how much history is retained.
+    const perCheck = Math.max(50, Math.ceil(RECENT_RESULTS / Math.max(1, checkRows.length)));
+    const [dailyRows, ...resultRows] = await this.binding.batch<Record<string, unknown>>([
+      this.binding
+        .prepare(
+          `SELECT d.day, SUM(d.total) AS total, SUM(d.up) AS up
+           FROM check_daily_stats d JOIN http_checks c ON c.id = d.check_id
+           WHERE c.site_id = ?1 AND d.day > ?2 GROUP BY d.day ORDER BY d.day`,
+        )
+        .bind(id, dayOffset(30)),
+      ...checkRows.map((check) =>
+        this.binding
+          .prepare(
+            `SELECT id, check_id, checked_at, manual, state, reason, message, status_code, latency_ms
+             FROM http_check_results WHERE check_id = ?1 ORDER BY checked_at DESC LIMIT ?2`,
+          )
+          .bind(check.id, perCheck),
+      ),
+    ]);
+    const results = resultRows
+      .flatMap((rows, index) =>
+        rows.results.map((row): Record<string, unknown> => ({
+          ...row,
+          check_name: checkRows[index].name,
+          check_kind: checkRows[index].kind,
+        })),
       )
-      .bind(id)
-      .all();
+      .sort((left, right) => String(right.checked_at).localeCompare(String(left.checked_at)));
     return {
       site,
       checks: checkRows,
@@ -282,7 +233,8 @@ export class D1Repository implements RunnerRepository {
         ),
       })),
       warnings: warningRows,
-      results: recentResults.results,
+      daily: dailyRows.results,
+      results,
     };
   }
 
@@ -295,7 +247,7 @@ export class D1Repository implements RunnerRepository {
   }) {
     const now = new Date().toISOString();
     const existing = await this.db.select({ count: sql<number>`count(*)` }).from(sites).get();
-    if ((existing?.count ?? 0) >= 10) throw new Error("Site limit reached");
+    if ((existing?.count ?? 0) >= MAX_SITES) throw new LimitError("Site limit reached");
     const inserted = await this.db
       .insert(sites)
       .values({
@@ -323,6 +275,24 @@ export class D1Repository implements RunnerRepository {
   }
 
   async updateSite(id: number, input: Partial<typeof sites.$inferInsert>) {
+    const previous = await this.db.select().from(sites).where(eq(sites.id, id)).get();
+    if (!previous) return undefined;
+    if (input.primaryUrl !== undefined && input.primaryUrl !== previous.primaryUrl) {
+      // The new address has its own certificate; forget everything known about the old one.
+      input = {
+        ...input,
+        certificateExpiresAt: null,
+        lastCertificateCheckAt: null,
+        lastCertificateAlertAt: null,
+        certificateError: null,
+      };
+    }
+    if (input.primaryUrl !== undefined || input.name !== undefined) {
+      await this.db
+        .update(httpChecks)
+        .set({ url: input.primaryUrl, name: input.name, updatedAt: new Date().toISOString() })
+        .where(and(eq(httpChecks.siteId, id), eq(httpChecks.kind, "primary")));
+    }
     const rows = await this.db
       .update(sites)
       .set({ ...input, updatedAt: new Date().toISOString() })
@@ -335,22 +305,20 @@ export class D1Repository implements RunnerRepository {
     await this.db.delete(sites).where(eq(sites.id, id));
   }
 
-  async listDueHttpChecks(limit = 110) {
+  private dueChecks() {
     return this.db
       .select({
         check: httpChecks,
-        site: {
-          id: sites.id,
-          name: sites.name,
-          primaryUrl: sites.primaryUrl,
-          certificateWarningDays: sites.certificateWarningDays,
-          lastCertificateCheckAt: sites.lastCertificateCheckAt,
-          certificateExpiresAt: sites.certificateExpiresAt,
-          lastCertificateAlertAt: sites.lastCertificateAlertAt,
-        },
+        site: { id: sites.id, name: sites.name, primaryUrl: sites.primaryUrl },
+        secretEnvelope: httpCheckSecrets.envelopeJson,
       })
       .from(httpChecks)
       .innerJoin(sites, eq(httpChecks.siteId, sites.id))
+      .leftJoin(httpCheckSecrets, eq(httpCheckSecrets.checkId, httpChecks.id));
+  }
+
+  async listDueHttpChecks(limit = MAX_ENABLED_CHECKS) {
+    return this.dueChecks()
       .where(and(eq(httpChecks.enabled, true), eq(sites.enabled, true)))
       .orderBy(asc(httpChecks.lastCheckedAt), asc(httpChecks.id))
       .limit(limit);
@@ -362,22 +330,10 @@ export class D1Repository implements RunnerRepository {
 
   async getHttpChecksByIds(ids: number[]) {
     if (ids.length === 0) return [];
-    return this.db
-      .select({
-        check: httpChecks,
-        site: {
-          id: sites.id,
-          name: sites.name,
-          primaryUrl: sites.primaryUrl,
-          certificateWarningDays: sites.certificateWarningDays,
-          lastCertificateCheckAt: sites.lastCertificateCheckAt,
-          certificateExpiresAt: sites.certificateExpiresAt,
-          lastCertificateAlertAt: sites.lastCertificateAlertAt,
-        },
-      })
-      .from(httpChecks)
-      .innerJoin(sites, eq(httpChecks.siteId, sites.id))
-      .where(inArray(httpChecks.id, ids));
+    // Re-checks the enabled flags: a check may be paused while its shard is still queued.
+    return this.dueChecks().where(
+      and(inArray(httpChecks.id, ids), eq(httpChecks.enabled, true), eq(sites.enabled, true)),
+    );
   }
 
   async countEnabledHttpChecks(): Promise<number> {
@@ -390,8 +346,8 @@ export class D1Repository implements RunnerRepository {
   }
 
   async createHttpCheck(input: typeof httpChecks.$inferInsert) {
-    if (input.enabled !== false && (await this.countEnabledHttpChecks()) >= 110) {
-      throw new Error("Enabled HTTP check limit reached");
+    if (input.enabled !== false && (await this.countEnabledHttpChecks()) >= MAX_ENABLED_CHECKS) {
+      throw new LimitError("Enabled HTTP check limit reached");
     }
     const now = new Date().toISOString();
     const rows = await this.db
@@ -404,8 +360,8 @@ export class D1Repository implements RunnerRepository {
   async updateHttpCheck(id: number, input: Partial<typeof httpChecks.$inferInsert>) {
     if (input.enabled === true) {
       const current = await this.getHttpCheck(id);
-      if (current && !current.enabled && (await this.countEnabledHttpChecks()) >= 110) {
-        throw new Error("Enabled HTTP check limit reached");
+      if (current && !current.enabled && (await this.countEnabledHttpChecks()) >= MAX_ENABLED_CHECKS) {
+        throw new LimitError("Enabled HTTP check limit reached");
       }
     }
     const rows = await this.db
@@ -418,8 +374,22 @@ export class D1Repository implements RunnerRepository {
 
   async deleteHttpCheck(id: number): Promise<void> {
     const check = await this.getHttpCheck(id);
-    if (check?.kind === "primary") throw new Error("Primary check cannot be deleted");
-    await this.db.delete(httpChecks).where(eq(httpChecks.id, id));
+    if (check?.kind === "primary") throw new LimitError("Primary check cannot be deleted");
+    if (!check) return;
+    await this.db.batch([
+      this.db.delete(httpChecks).where(eq(httpChecks.id, id)),
+      // Remember the decision so the next discovery run does not bring the endpoint back.
+      this.db
+        .update(discoveryCandidates)
+        .set({ decision: "suppressed" })
+        .where(
+          and(
+            eq(discoveryCandidates.siteId, check.siteId),
+            eq(discoveryCandidates.normalizedUrl, check.url),
+            eq(discoveryCandidates.method, check.method),
+          ),
+        ),
+    ]);
   }
 
   async saveHttpCheckSecret(checkId: number, envelopeJson: string, keyVersion = 1) {
@@ -431,6 +401,10 @@ export class D1Repository implements RunnerRepository {
         target: httpCheckSecrets.checkId,
         set: { envelopeJson, keyVersion, updatedAt: now },
       });
+  }
+
+  async deleteHttpCheckSecret(checkId: number) {
+    await this.db.delete(httpCheckSecrets).where(eq(httpCheckSecrets.checkId, checkId));
   }
 
   async getHttpCheckSecret(checkId: number) {
@@ -445,16 +419,41 @@ export class D1Repository implements RunnerRepository {
       .returning({ id: httpCheckResults.id });
     if (inserted.length === 0) return false;
     if (!input.manual) {
-      await this.db
-        .update(httpChecks)
-        .set({
-          currentStatus: input.state,
-          lastCheckedAt: input.checkedAt,
-          lastLatencyMs: input.latencyMs,
-          lastReason: input.reason,
-          updatedAt: input.checkedAt,
-        })
-        .where(eq(httpChecks.id, input.checkId));
+      const up = input.state === "healthy" || input.state === "degraded" ? 1 : 0;
+      await this.db.batch([
+        this.db
+          .update(httpChecks)
+          .set({
+            currentStatus: input.state,
+            lastCheckedAt: input.checkedAt,
+            lastLatencyMs: input.latencyMs,
+            lastReason: input.reason,
+          })
+          .where(
+            and(
+              eq(httpChecks.id, input.checkId),
+              // A slow run must not overwrite the outcome of a newer one.
+              or(isNull(httpChecks.lastCheckedAt), lte(httpChecks.lastCheckedAt, input.checkedAt)),
+            ),
+          ),
+        this.db
+          .insert(checkDailyStats)
+          .values({
+            checkId: input.checkId,
+            day: input.checkedAt.slice(0, 10),
+            total: 1,
+            up,
+            latencyTotalMs: input.latencyMs,
+          })
+          .onConflictDoUpdate({
+            target: [checkDailyStats.checkId, checkDailyStats.day],
+            set: {
+              total: sql`${checkDailyStats.total} + 1`,
+              up: sql`${checkDailyStats.up} + ${up}`,
+              latencyTotalMs: sql`${checkDailyStats.latencyTotalMs} + ${input.latencyMs}`,
+            },
+          }),
+      ]);
     }
     return true;
   }
@@ -525,14 +524,94 @@ export class D1Repository implements RunnerRepository {
   }
 
   async openSiteIncident(input: typeof siteIncidents.$inferInsert) {
-    const rows = await this.db.insert(siteIncidents).values(input).returning();
+    const rows = await this.db.insert(siteIncidents).values(input).onConflictDoNothing().returning();
+    if (!rows[0]) {
+      const existing = await this.getOpenSiteIncident(input.siteId);
+      if (!existing) throw new Error("Incident could not be opened");
+      return { ...existing, created: false };
+    }
     await this.db.insert(incidentEvents).values({
       incidentId: rows[0].id,
       kind: "opened",
       occurredAt: input.openedAt,
       message: input.openingMessage,
     });
-    return rows[0];
+    return { ...rows[0], created: true };
+  }
+
+  private async touchIncident(incidentId: number, failedAt: string) {
+    await this.db
+      .update(siteIncidents)
+      .set({ latestFailureAt: failedAt })
+      .where(eq(siteIncidents.id, incidentId));
+  }
+
+  async listOpenIncidentSiteIds(): Promise<number[]> {
+    const rows = await this.db
+      .select({ siteId: siteIncidents.siteId })
+      .from(siteIncidents)
+      .where(isNull(siteIncidents.closedAt));
+    return rows.map((row) => row.siteId);
+  }
+
+  /**
+   * Brings incidents and site status back in line with what is actually being monitored.
+   * Paused or deleted targets can never report a recovery themselves, so without this an
+   * incident they belong to would stay open forever.
+   */
+  async settleSites(now: string): Promise<void> {
+    // Incident and first member are written separately; leave brand-new incidents alone.
+    const settledBefore = new Date(new Date(now).getTime() - 90_000).toISOString();
+    const [, , closed] = await this.binding.batch<{ id: number }>([
+      this.binding
+        .prepare(
+          `UPDATE incident_checks SET recovered_at = ?1 WHERE recovered_at IS NULL AND check_id IN (
+             SELECT c.id FROM http_checks c JOIN sites s ON s.id = c.site_id WHERE c.enabled = 0 OR s.enabled = 0
+           )`,
+        )
+        .bind(now),
+      this.binding
+        .prepare(
+          `UPDATE incident_journeys SET recovered_at = ?1 WHERE recovered_at IS NULL AND journey_id IN (
+             SELECT j.id FROM journeys j JOIN sites s ON s.id = j.site_id WHERE j.enabled = 0 OR s.enabled = 0
+           )`,
+        )
+        .bind(now),
+      this.binding
+        .prepare(
+          `UPDATE site_incidents SET closed_at = ?1
+           WHERE closed_at IS NULL AND latest_failure_at < ?2
+             AND NOT EXISTS (SELECT 1 FROM incident_checks m WHERE m.incident_id = site_incidents.id AND m.recovered_at IS NULL)
+             AND NOT EXISTS (SELECT 1 FROM incident_journeys m WHERE m.incident_id = site_incidents.id AND m.recovered_at IS NULL)
+           RETURNING id`,
+        )
+        .bind(now, settledBefore),
+    ]);
+    if (closed.results.length > 0) {
+      await this.db.insert(incidentEvents).values(
+        closed.results.map(({ id }) => ({
+          incidentId: id,
+          kind: "closed" as const,
+          occurredAt: now,
+          message: "Closed because no affected target is monitored any more",
+        })),
+      );
+    }
+    await this.binding
+      .prepare(
+        `WITH expected AS (
+           SELECT s.id, CASE
+             WHEN EXISTS (SELECT 1 FROM site_incidents i WHERE i.site_id = s.id AND i.closed_at IS NULL) THEN 'down'
+             WHEN EXISTS (SELECT 1 FROM http_checks c WHERE c.site_id = s.id AND c.enabled = 1 AND c.current_status = 'degraded') THEN 'degraded'
+             WHEN EXISTS (SELECT 1 FROM http_checks c WHERE c.site_id = s.id AND c.enabled = 1 AND c.current_status = 'healthy') THEN 'healthy'
+             ELSE 'unknown' END AS status
+           FROM sites s
+         )
+         UPDATE sites SET current_status = expected.status, updated_at = ?1
+         FROM expected WHERE expected.id = sites.id AND sites.current_status <> expected.status`,
+      )
+      .bind(now)
+      .run();
   }
 
   async joinIncidentCheck(
@@ -552,10 +631,14 @@ export class D1Repository implements RunnerRepository {
       .onConflictDoNothing({ target: [incidentChecks.incidentId, incidentChecks.checkId] })
       .returning({ checkId: incidentChecks.checkId });
     if (inserted.length === 0) {
-      await this.db
-        .update(incidentChecks)
-        .set({ lastFailedAt: failedAt, recoveredAt: null })
-        .where(and(eq(incidentChecks.incidentId, incidentId), eq(incidentChecks.checkId, checkId)));
+      const key = and(eq(incidentChecks.incidentId, incidentId), eq(incidentChecks.checkId, checkId));
+      const known = await this.db.select().from(incidentChecks).where(key).get();
+      await this.db.update(incidentChecks).set({ lastFailedAt: failedAt, recoveredAt: null }).where(key);
+      if (known && !known.recoveredAt) {
+        // Still failing: the timeline records changes, not every minute of an outage.
+        await this.touchIncident(incidentId, failedAt);
+        return false;
+      }
     }
     await this.db.insert(incidentEvents).values({
       incidentId,
@@ -564,10 +647,7 @@ export class D1Repository implements RunnerRepository {
       occurredAt: failedAt,
       message,
     });
-    await this.db
-      .update(siteIncidents)
-      .set({ latestFailureAt: failedAt })
-      .where(eq(siteIncidents.id, incidentId));
+    await this.touchIncident(incidentId, failedAt);
     return inserted.length > 0;
   }
 
@@ -630,15 +710,16 @@ export class D1Repository implements RunnerRepository {
       .onConflictDoNothing({ target: [incidentJourneys.incidentId, incidentJourneys.journeyId] })
       .returning({ journeyId: incidentJourneys.journeyId });
     if (inserted.length === 0) {
-      await this.db
-        .update(incidentJourneys)
-        .set({ lastFailedAt: failedAt, recoveredAt: null })
-        .where(
-          and(
-            eq(incidentJourneys.incidentId, incidentId),
-            eq(incidentJourneys.journeyId, journeyId),
-          ),
-        );
+      const key = and(
+        eq(incidentJourneys.incidentId, incidentId),
+        eq(incidentJourneys.journeyId, journeyId),
+      );
+      const known = await this.db.select().from(incidentJourneys).where(key).get();
+      await this.db.update(incidentJourneys).set({ lastFailedAt: failedAt, recoveredAt: null }).where(key);
+      if (known && !known.recoveredAt) {
+        await this.touchIncident(incidentId, failedAt);
+        return false;
+      }
     }
     await this.db.insert(incidentEvents).values({
       incidentId,
@@ -646,10 +727,7 @@ export class D1Repository implements RunnerRepository {
       occurredAt: failedAt,
       message,
     });
-    await this.db
-      .update(siteIncidents)
-      .set({ latestFailureAt: failedAt })
-      .where(eq(siteIncidents.id, incidentId));
+    await this.touchIncident(incidentId, failedAt);
     return inserted.length > 0;
   }
 
@@ -721,7 +799,7 @@ export class D1Repository implements RunnerRepository {
     await this.db
       .update(sites)
       .set({ currentStatus, updatedAt: new Date().toISOString() })
-      .where(eq(sites.id, siteId));
+      .where(and(eq(sites.id, siteId), ne(sites.currentStatus, currentStatus ?? "unknown")));
   }
 
   async listJourneys(siteId: number) {
@@ -782,8 +860,16 @@ export class D1Repository implements RunnerRepository {
     journeyId: number,
     steps: Array<{ position: number; type: string; configJson: string }>,
   ) {
-    await this.db.delete(journeySteps).where(eq(journeySteps.journeyId, journeyId));
-    if (steps.length) await this.db.insert(journeySteps).values(steps.map((step) => ({ journeyId, ...step })));
+    const clear = this.db.delete(journeySteps).where(eq(journeySteps.journeyId, journeyId));
+    if (steps.length === 0) {
+      await clear;
+      return;
+    }
+    // D1 allows 100 bound parameters per statement, so insert steps one by one in a transaction.
+    await this.db.batch([
+      clear,
+      ...steps.map((step) => this.db.insert(journeySteps).values({ journeyId, ...step })),
+    ]);
   }
 
   async saveJourneySecret(journeyId: number, envelopeJson: string, keyVersion = 1) {
@@ -802,28 +888,43 @@ export class D1Repository implements RunnerRepository {
   }
 
   async listDueJourneys(limit = 10) {
-    return this.db
-      .select()
+    const rows = await this.db
+      .select({ journey: journeys })
       .from(journeys)
-      .where(eq(journeys.enabled, true))
+      .innerJoin(sites, eq(sites.id, journeys.siteId))
+      .where(and(eq(journeys.enabled, true), eq(sites.enabled, true)))
       .orderBy(asc(journeys.lastRunAt), asc(journeys.id))
       .limit(limit);
+    return rows.map((row) => row.journey);
   }
 
-  async listEnabledHttpsSites() {
+  async listSitesDueForCertificateCheck(now: Date) {
+    const staleBefore = new Date(now.getTime() - 60 * 60_000).toISOString();
     return this.db
       .select()
       .from(sites)
-      .where(and(eq(sites.enabled, true), sql`${sites.primaryUrl} LIKE 'https://%'`));
+      .where(
+        and(
+          eq(sites.enabled, true),
+          sql`${sites.primaryUrl} LIKE 'https://%'`,
+          or(isNull(sites.lastCertificateCheckAt), lte(sites.lastCertificateCheckAt, staleBefore)),
+        ),
+      );
   }
 
-  async updateSiteCertificate(siteId: number, expiresAt: string, checkedAt: string) {
+  /** A failed inspection keeps the last known expiry so the warning threshold still applies. */
+  async updateSiteCertificate(
+    siteId: number,
+    outcome: { expiresAt: string } | { error: string },
+    checkedAt: string,
+  ) {
     await this.db
       .update(sites)
       .set({
-        certificateExpiresAt: expiresAt,
+        ...("expiresAt" in outcome
+          ? { certificateExpiresAt: outcome.expiresAt, certificateError: null }
+          : { certificateError: outcome.error.slice(0, 300) }),
         lastCertificateCheckAt: checkedAt,
-        updatedAt: checkedAt,
       })
       .where(eq(sites.id, siteId));
   }
@@ -920,9 +1021,10 @@ export class D1Repository implements RunnerRepository {
       .where(
         and(
           or(eq(notifications.status, "pending"), eq(notifications.status, "retry")),
-          or(isNull(notifications.nextAttemptAt), lt(notifications.nextAttemptAt, now)),
+          or(isNull(notifications.nextAttemptAt), lte(notifications.nextAttemptAt, now)),
         ),
       )
+      .orderBy(asc(notifications.id))
       .limit(limit);
   }
 
@@ -930,43 +1032,87 @@ export class D1Repository implements RunnerRepository {
     await this.db.update(notifications).set(input).where(eq(notifications.id, id));
   }
 
+  /** Keeps one open warning per site and kind, refreshed while the condition persists. */
   async createOperationalWarning(
     kind: string,
     message: string,
     siteId: number | null = null,
     occurredAt = new Date().toISOString(),
   ) {
-    await this.db.insert(operationalWarnings).values({ siteId, kind, message, occurredAt });
+    const refreshed = await this.db
+      .update(operationalWarnings)
+      .set({ message, occurredAt })
+      .where(
+        and(
+          eq(operationalWarnings.kind, kind),
+          siteId === null ? isNull(operationalWarnings.siteId) : eq(operationalWarnings.siteId, siteId),
+          isNull(operationalWarnings.resolvedAt),
+        ),
+      )
+      .returning({ id: operationalWarnings.id });
+    if (refreshed.length === 0) {
+      await this.db.insert(operationalWarnings).values({ siteId, kind, message, occurredAt });
+    }
   }
 
-  async deleteExpiredSiteData(cutoff: string, batchSize = 500): Promise<number> {
-    let deleted = 0;
-    for (const table of ["http_check_results", "journey_results", "incident_events", "notifications"] as const) {
-      const timeColumn =
-        table === "http_check_results" || table === "journey_results"
-          ? "checked_at"
-          : table === "incident_events"
-            ? "occurred_at"
-            : "created_at";
-      const result = await this.binding
-        .prepare(
-          `DELETE FROM ${table} WHERE id IN (
-             SELECT id FROM ${table} WHERE ${timeColumn} < ?1 ORDER BY ${timeColumn} LIMIT ?2
-           )`,
-        )
-        .bind(cutoff, batchSize)
-        .run();
-      deleted += result.meta.changes ?? 0;
-    }
-    const incidentsResult = await this.binding
-      .prepare(
-        `DELETE FROM site_incidents WHERE id IN (
-           SELECT id FROM site_incidents WHERE closed_at IS NOT NULL AND closed_at < ?1
-           ORDER BY closed_at LIMIT ?2
-         )`,
+  async resolveOperationalWarnings(kind: string, siteId: number | null, resolvedAt: string) {
+    await this.db
+      .update(operationalWarnings)
+      .set({ resolvedAt })
+      .where(
+        and(
+          eq(operationalWarnings.kind, kind),
+          siteId === null ? isNull(operationalWarnings.siteId) : eq(operationalWarnings.siteId, siteId),
+          isNull(operationalWarnings.resolvedAt),
+        ),
+      );
+  }
+
+  async listGlobalWarnings() {
+    return this.db
+      .select()
+      .from(operationalWarnings)
+      .where(
+        and(
+          isNull(operationalWarnings.siteId),
+          isNull(operationalWarnings.resolvedAt),
+          gte(operationalWarnings.occurredAt, new Date(Date.now() - WARNING_TTL_MS).toISOString()),
+        ),
       )
-      .bind(cutoff, batchSize)
-      .run();
-    return deleted + (incidentsResult.meta.changes ?? 0);
+      .orderBy(desc(operationalWarnings.occurredAt));
+  }
+
+  /** Deletes in bounded batches until caught up; ingest can exceed 150,000 results a day. */
+  async deleteExpiredSiteData(cutoff: string, batchSize = 5_000, maxBatches = 20): Promise<number> {
+    const statements = [
+      // Join order matters: driving from the parent uses the (parent, time) index instead of a full scan.
+      `DELETE FROM http_check_results WHERE id IN (
+         SELECT r.id FROM http_checks c CROSS JOIN http_check_results r
+           ON r.check_id = c.id AND r.checked_at < ?1 LIMIT ?2)`,
+      `DELETE FROM journey_results WHERE id IN (
+         SELECT r.id FROM journeys j CROSS JOIN journey_results r
+           ON r.journey_id = j.id AND r.checked_at < ?1 LIMIT ?2)`,
+      `DELETE FROM site_incidents WHERE id IN (
+         SELECT id FROM site_incidents WHERE closed_at IS NOT NULL AND closed_at < ?1 LIMIT ?2)`,
+      `DELETE FROM notifications WHERE id IN (SELECT id FROM notifications WHERE created_at < ?1 LIMIT ?2)`,
+      `DELETE FROM discovery_runs WHERE id IN (SELECT id FROM discovery_runs WHERE started_at < ?1 LIMIT ?2)`,
+      `DELETE FROM operational_warnings WHERE id IN (
+         SELECT id FROM operational_warnings WHERE occurred_at < ?1 LIMIT ?2)`,
+      `DELETE FROM check_daily_stats WHERE (check_id, day) IN (
+         SELECT check_id, day FROM check_daily_stats WHERE day < substr(?1, 1, 10) LIMIT ?2)`,
+      `DELETE FROM login_attempts WHERE client IN (
+         SELECT client FROM login_attempts WHERE window_started_at < ?1 LIMIT ?2)`,
+      `DELETE FROM leases WHERE key IN (SELECT key FROM leases WHERE expires_at < ?1 LIMIT ?2)`,
+    ];
+    let deleted = 0;
+    for (const statement of statements) {
+      for (let batch = 0; batch < maxBatches; batch += 1) {
+        const result = await this.binding.prepare(statement).bind(cutoff, batchSize).run();
+        const changes = result.meta.changes ?? 0;
+        deleted += changes;
+        if (changes < batchSize) break;
+      }
+    }
+    return deleted;
   }
 }

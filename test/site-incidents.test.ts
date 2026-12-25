@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { decideSiteIncident } from "../src/worker/domain/site-incidents";
 import {
   SiteIncidentService,

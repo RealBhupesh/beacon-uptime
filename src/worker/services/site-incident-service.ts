@@ -9,7 +9,7 @@ export interface SiteIncidentRepository {
     latestFailureAt: string;
     cause: string;
     openingMessage: string;
-  }): Promise<{ id: number }>;
+  }): Promise<{ id: number; created?: boolean }>;
   joinIncidentCheck(
     incidentId: number,
     checkId: number,
@@ -87,6 +87,8 @@ export class SiteIncidentService {
         event.message,
       );
       await this.repository.setSiteStatus(event.siteId, "down");
+      // Another worker opened the same incident first and already queued the alert.
+      if (incident.created === false) return;
       await this.repository.enqueueIncidentNotification({
         siteId: event.siteId,
         incidentId: incident.id,
@@ -160,15 +162,17 @@ export class SiteIncidentService {
           openingMessage: `${event.journeyName}: ${event.message}`,
         });
         incidentId = incident.id;
-        await this.repository.enqueueIncidentNotification({
-          siteId: event.siteId,
-          incidentId,
-          kind: "down",
-          occurredAt: event.checkedAt,
-          siteName: event.siteName,
-          siteUrl: event.siteUrl,
-          message: `${event.journeyName}: ${event.message}`,
-        });
+        if (incident.created !== false) {
+          await this.repository.enqueueIncidentNotification({
+            siteId: event.siteId,
+            incidentId,
+            kind: "down",
+            occurredAt: event.checkedAt,
+            siteName: event.siteName,
+            siteUrl: event.siteUrl,
+            message: `${event.journeyName}: ${event.message}`,
+          });
+        }
       }
       await this.repository.joinIncidentJourney(
         incidentId,

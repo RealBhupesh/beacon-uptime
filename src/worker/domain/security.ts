@@ -19,6 +19,8 @@ export function isAllowedMutationOrigin(request: Request): boolean {
   const requestOrigin = new URL(request.url).origin;
   if (origin === requestOrigin || origin === forwardedOrigin(request)) return true;
 
+  // Sandboxed frames and privacy redirects send the literal string "null".
+  if (!URL.canParse(origin)) return false;
   const originUrl = new URL(origin);
   const requestUrl = new URL(request.url);
   return isLoopback(originUrl.hostname) && isLoopback(requestUrl.hostname);

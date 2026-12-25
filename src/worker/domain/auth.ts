@@ -1,5 +1,6 @@
 const encoder = new TextEncoder();
-const PBKDF2_ITERATIONS = 210_000;
+// The deployed Workers runtime rejects PBKDF2 above 100,000 iterations (local workerd does not).
+export const PBKDF2_ITERATIONS = 100_000;
 
 function toBase64Url(bytes: Uint8Array): string {
   let binary = "";
@@ -39,11 +40,12 @@ function constantTimeEqual(left: Uint8Array, right: Uint8Array): boolean {
 
 export async function createPasswordHash(password: string, salt = crypto.getRandomValues(new Uint8Array(16))): Promise<string> {
   const hash = await derivePassword(password, salt);
-  return `pbkdf2-sha256$${PBKDF2_ITERATIONS}$${toBase64Url(salt)}$${toBase64Url(hash)}`;
+  // ":" rather than the customary "$", which .env files and shells expand as a variable.
+  return `pbkdf2-sha256:${PBKDF2_ITERATIONS}:${toBase64Url(salt)}:${toBase64Url(hash)}`;
 }
 
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const [algorithm, iterations, encodedSalt, encodedHash] = stored.split("$");
+  const [algorithm, iterations, encodedSalt, encodedHash] = stored.split(/[:$]/);
   if (algorithm !== "pbkdf2-sha256" || Number(iterations) !== PBKDF2_ITERATIONS || !encodedSalt || !encodedHash) {
     return false;
   }
