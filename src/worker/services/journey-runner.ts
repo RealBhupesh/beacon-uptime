@@ -224,7 +224,8 @@ function journeyPage(page: Page, close: () => Promise<void>): JourneyPage {
       await page.waitForURL(value);
     },
     assertText: async (value) => {
-      await page.getByText(value).waitFor({ state: "visible" });
+      // The text may legitimately appear more than once, or also in a hidden element.
+      await page.getByText(value).filter({ visible: true }).first().waitFor({ state: "visible" });
     },
     assertVisible: async (locator) => {
       await playwrightLocator(page, locator).waitFor({ state: "visible" });
