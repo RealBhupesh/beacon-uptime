@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, BellRing, Clock3, Gauge, LogOut, Plus, Radio, ShieldCheck, TriangleAlert } from "lucide-react";
+import { BellRing, Clock3, Gauge, Plus, Radio, ShieldCheck, TriangleAlert } from "lucide-react";
 import { Link } from "react-router-dom";
 import { formatDistanceToNow } from "date-fns";
 import { useState } from "react";
@@ -8,13 +8,14 @@ import { formatUptime } from "../lib/format";
 import { SiteDialog } from "../components/SiteDialog";
 import { Sparkline } from "../components/Sparkline";
 import { StatusPill } from "../components/StatusPill";
+import { WorkspaceHeader } from "../components/WorkspaceHeader";
 
 interface DashboardPageProps {
   onLogout(): Promise<void>;
 }
 
 function systemProblems(system: DashboardData["system"]) {
-  // Undelivered alerts are implied by the "email is off" notice below.
+  // Undelivered alerts are implied by the "alerts are off" notice below.
   const relevant = system.warnings.filter((warning) => system.emailConfigured || warning.kind !== "alert_delivery");
   const problems = relevant.map((warning) => ({ title: "Monitoring needs attention", detail: warning.message }));
   if (!system.schedulerHealthy) {
@@ -25,10 +26,16 @@ function systemProblems(system: DashboardData["system"]) {
         : "No scheduled run has completed yet. Right after a deployment this resolves within a few minutes.",
     });
   }
-  if (!system.emailConfigured) {
+  if (system.lateHeartbeats.length > 0) {
     problems.push({
-      title: "Email alerts are off",
-      detail: "Set RESEND_API_KEY, ALERT_EMAIL and ALERT_FROM on the Worker to be notified about outages.",
+      title: system.lateHeartbeats.length === 1 ? "A job needs attention" : `${system.lateHeartbeats.length} jobs need attention`,
+      detail: `Overdue or failed: ${system.lateHeartbeats.join(", ")}. See Heartbeats.`,
+    });
+  }
+  if (!system.emailConfigured && system.alertChannels === 0) {
+    problems.push({
+      title: "Alerts are off",
+      detail: "Add Slack, Discord or a webhook on the Alerts page, or set RESEND_API_KEY, ALERT_EMAIL and ALERT_FROM on the Worker for email.",
     });
   }
   return problems;
@@ -56,7 +63,7 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
   });
 
   const testAlert = useMutation({
-    mutationFn: () => api("/api/notifications/test", { method: "POST" }),
+    mutationFn: () => api<{ delivered: string[] }>("/api/notifications/test", { method: "POST" }),
   });
 
   const data = dashboard.data;
@@ -71,21 +78,14 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
 
   return (
     <div className="app-shell">
-      <header className="topbar">
-        <div className="brand-lockup"><span className="brand-mark"><Activity size={20} /></span><span>Beacon</span></div>
-        <nav className="topbar-nav" aria-label="Workspace">
-          <span className="nav-active">Overview</span>
-        </nav>
-        <div className="topbar-actions">
+      <WorkspaceHeader onLogout={onLogout}>
           {data && (
             <span className={`live-indicator ${data.system.schedulerHealthy ? "" : "live-stalled"}`}>
               <i /> {data.system.schedulerHealthy ? "Checking every minute" : "Checks not running"}
             </span>
           )}
           <button className="icon-button" onClick={() => testAlert.mutate()} disabled={testAlert.isPending} aria-label="Send a test alert" title="Send a test alert"><BellRing size={17} /></button>
-          <button className="icon-button" onClick={onLogout} aria-label="Log out" title="Log out"><LogOut size={18} /></button>
-        </div>
-      </header>
+      </WorkspaceHeader>
 
       <main className="dashboard">
         <section className="dashboard-heading">
@@ -104,7 +104,7 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
           </section>
         ))}
         {actionError && <p className="form-error action-message" role="alert">{actionError.message}</p>}
-        {testAlert.isSuccess && <p className="test-result action-message" role="status">Test alert sent. Check your inbox.</p>}
+        {testAlert.isSuccess && <p className="test-result action-message" role="status">Test alert sent to {testAlert.data.delivered.join(", ")}.</p>}
 
         <section className="metric-grid" aria-label="Monitoring summary">
           <article className="metric-card metric-card-primary"><Radio /><span>Total sites</span><strong>{data?.summary.total ?? "—"}</strong><small>of {limit} available</small></article>

@@ -10,6 +10,16 @@ const MonitorDetailPage = lazy(() =>
   import("./pages/MonitorDetailPage").then((module) => ({ default: module.MonitorDetailPage })),
 );
 
+const AlertsPage = lazy(() => import("./pages/AlertsPage").then((module) => ({ default: module.AlertsPage })));
+const HeartbeatsPage = lazy(() =>
+  import("./pages/HeartbeatsPage").then((module) => ({ default: module.HeartbeatsPage })),
+);
+
+async function logOut() {
+  await api("/api/auth/logout", { method: "POST" });
+  window.location.assign("/");
+}
+
 /** An expired session surfaces as a 401 on any request; re-checking the session shows the login page. */
 function onRequestError(error: unknown) {
   if (isUnauthorized(error)) void queryClient.invalidateQueries({ queryKey: ["session"] });
@@ -64,10 +74,9 @@ function SessionRouter() {
       <ErrorBoundary>
         <Suspense fallback={<div className="page-loading" role="status">Loading...</div>}>
           <Routes>
-            <Route path="/" element={<DashboardPage onLogout={async () => {
-              await api("/api/auth/logout", { method: "POST" });
-              window.location.assign("/");
-            }} />} />
+            <Route path="/" element={<DashboardPage onLogout={logOut} />} />
+            <Route path="/heartbeats" element={<HeartbeatsPage onLogout={logOut} />} />
+            <Route path="/alerts" element={<AlertsPage onLogout={logOut} />} />
             <Route path="/monitors/:id" element={<MonitorDetailPage />} />
             <Route path="*" element={
               <div className="page-message"><h1>Nothing here.</h1><p>This page does not exist.</p><Link className="button button-primary" to="/">Back to all sites</Link></div>

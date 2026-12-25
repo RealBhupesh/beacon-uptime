@@ -1,10 +1,14 @@
 import { and, asc, desc, eq, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
+import { alertSubject, alertText, type AlertEvent } from "../domain/alert-channels";
 import { LimitError } from "../domain/errors";
+import type { HeartbeatTransition } from "../domain/heartbeats";
 import {
+  alertChannels,
   checkDailyStats,
   discoveryCandidates,
   discoveryRuns,
+  heartbeats,
   httpCheckResults,
   httpCheckSecrets,
   httpChecks,
@@ -25,8 +29,14 @@ import {
 
 export const MAX_SITES = 10;
 export const MAX_ENABLED_CHECKS = 110;
+export const MAX_ALERT_CHANNELS = 5;
+export const MAX_HEARTBEATS = 20;
 const RECENT_RESULTS = 500;
+const DUE_PER_DESTINATION = 10;
 const WARNING_TTL_MS = 24 * 60 * 60_000;
+
+/** Each channel has its own delivery warning, so one recovering does not hide another. */
+export const channelWarningKind = (channelId: number) => `alert_delivery_channel_${channelId}`;
 
 function dayOffset(days: number, now = Date.now()): string {
   return new Date(now - days * 24 * 60 * 60_000).toISOString().slice(0, 10);
@@ -142,8 +152,13 @@ export class D1Repository {
   async getSiteDetail(id: number) {
     const site = await this.db.select().from(sites).where(eq(sites.id, id)).get();
     if (!site) return null;
-    const [checkRows, candidateRows, journeyRows, incidentRows, incidentJourneyRows, warningRows] = await Promise.all([
+    const [checkRows, secretRows, candidateRows, journeyRows, incidentRows, incidentJourneyRows, warningRows] = await Promise.all([
       this.db.select().from(httpChecks).where(eq(httpChecks.siteId, id)).orderBy(asc(httpChecks.id)),
+      this.db
+        .select({ checkId: httpCheckSecrets.checkId })
+        .from(httpCheckSecrets)
+        .innerJoin(httpChecks, eq(httpChecks.id, httpCheckSecrets.checkId))
+        .where(eq(httpChecks.siteId, id)),
       this.db
         .select()
         .from(discoveryCandidates)
@@ -223,7 +238,10 @@ export class D1Repository {
       .sort((left, right) => String(right.checked_at).localeCompare(String(left.checked_at)));
     return {
       site,
-      checks: checkRows,
+      checks: checkRows.map((check) => ({
+        ...check,
+        credentialsConfigured: secretRows.some((secret) => secret.checkId === check.id),
+      })),
       discoveryCandidates: candidateRows,
       journeys: journeyRows,
       incidents: incidentRows.results.map((incident) => ({
@@ -887,6 +905,10 @@ export class D1Repository {
     return this.db.select().from(journeySecrets).where(eq(journeySecrets.journeyId, journeyId)).get();
   }
 
+  async deleteJourneySecret(journeyId: number) {
+    await this.db.delete(journeySecrets).where(eq(journeySecrets.journeyId, journeyId));
+  }
+
   async listDueJourneys(limit = 10) {
     const rows = await this.db
       .select({ journey: journeys })
@@ -937,18 +959,20 @@ export class D1Repository {
     occurredAt: string;
   }) {
     const idempotencyKey = `site_${input.siteId}_certificate_${input.occurredAt.slice(0, 13)}`;
-    await this.createNotification({
-      siteId: input.siteId,
-      kind: "certificate",
-      idempotencyKey,
-      status: "pending",
-      payloadJson: JSON.stringify({
-        subject: `TLS EXPIRY: ${input.siteName}`,
-        text: `${input.siteName}\n${input.siteUrl}\n\nCertificate expires ${input.expiresAt}`,
+    await this.binding.batch(
+      this.alertStatements({
+        siteId: input.siteId,
+        incidentId: null,
+        idempotencyKey,
+        event: {
+          kind: "certificate",
+          name: input.siteName,
+          url: input.siteUrl,
+          message: `Certificate expires ${input.expiresAt}`,
+          occurredAt: input.occurredAt,
+        },
       }),
-      attempts: 0,
-      createdAt: input.occurredAt,
-    });
+    );
     await this.db
       .update(sites)
       .set({ lastCertificateAlertAt: input.occurredAt, updatedAt: input.occurredAt })
@@ -999,37 +1023,219 @@ export class D1Repository {
       0,
       256,
     );
-    await this.createNotification({
-      siteId: input.siteId,
-      incidentId: input.incidentId,
-      kind: input.kind,
-      idempotencyKey,
-      status: "pending",
-      payloadJson: JSON.stringify({
-        subject: `${input.kind === "down" ? "DOWN" : "RECOVERED"}: ${input.siteName}`,
-        text: `${input.siteName}\n${input.siteUrl}\n\n${input.message}\n\n${input.occurredAt}`,
+    await this.binding.batch(
+      this.alertStatements({
+        siteId: input.siteId,
+        incidentId: input.incidentId,
+        idempotencyKey,
+        event: {
+          kind: input.kind,
+          name: input.siteName,
+          url: input.siteUrl,
+          message: input.message,
+          occurredAt: input.occurredAt,
+        },
       }),
-      attempts: 0,
-      createdAt: input.occurredAt,
-    });
+    );
   }
 
-  async listDueNotifications(now: string, limit = 20) {
+  /**
+   * Queues one delivery for email and one per enabled channel. The optional guard is an SQL condition
+   * using parameters from ?7 on, so an alert can be tied to a state change in the same transaction.
+   */
+  private alertStatements(
+    alert: { siteId: number | null; incidentId: number | null; idempotencyKey: string; event: AlertEvent },
+    guard = "1",
+    guardValues: unknown[] = [],
+  ): D1PreparedStatement[] {
+    const { event } = alert;
+    const values = [
+      alert.siteId,
+      alert.incidentId,
+      event.kind,
+      alert.idempotencyKey,
+      JSON.stringify({ subject: alertSubject(event), text: alertText(event), event }),
+      event.occurredAt,
+      ...guardValues,
+    ];
+    const insert = `INSERT INTO notifications
+      (site_id, incident_id, channel_id, kind, idempotency_key, status, payload_json, attempts, created_at)`;
+    return [
+      `${insert} SELECT ?1, ?2, NULL, ?3, ?4, 'pending', ?5, 0, ?6
+       WHERE ${guard} ON CONFLICT (idempotency_key) DO NOTHING`,
+      `${insert} SELECT ?1, ?2, c.id, ?3, ?4 || '_channel_' || c.id, 'pending', ?5, 0, ?6
+       FROM alert_channels c WHERE c.enabled = 1 AND ${guard} ON CONFLICT (idempotency_key) DO NOTHING`,
+    ].map((statement) => this.binding.prepare(statement).bind(...values));
+  }
+
+  /** Capped per destination, so a backlog for one never keeps the others waiting. */
+  async listDueNotifications(now: string, perDestination = DUE_PER_DESTINATION) {
     return this.db
       .select()
       .from(notifications)
       .where(
-        and(
-          or(eq(notifications.status, "pending"), eq(notifications.status, "retry")),
-          or(isNull(notifications.nextAttemptAt), lte(notifications.nextAttemptAt, now)),
-        ),
+        sql`${notifications.id} IN (
+          SELECT id FROM (
+            SELECT n.id, ROW_NUMBER() OVER (PARTITION BY n.channel_id ORDER BY n.id) AS position
+            FROM notifications n LEFT JOIN alert_channels c ON c.id = n.channel_id
+            WHERE n.status IN ('pending', 'retry')
+              AND (n.next_attempt_at IS NULL OR n.next_attempt_at <= ${now})
+              AND (n.channel_id IS NULL OR c.enabled = 1)
+          ) WHERE position <= ${perDestination})`,
       )
-      .orderBy(asc(notifications.id))
-      .limit(limit);
+      .orderBy(asc(notifications.id));
   }
 
   async updateNotification(id: number, input: Partial<typeof notifications.$inferInsert>) {
     await this.db.update(notifications).set(input).where(eq(notifications.id, id));
+  }
+
+  async listAlertChannels() {
+    return this.db.select().from(alertChannels).orderBy(asc(alertChannels.id));
+  }
+
+  async getAlertChannel(id: number) {
+    return this.db.select().from(alertChannels).where(eq(alertChannels.id, id)).get();
+  }
+
+  async createAlertChannel(input: Pick<typeof alertChannels.$inferInsert, "kind" | "name" | "host" | "envelopeJson">) {
+    const existing = await this.db.select({ count: sql<number>`count(*)` }).from(alertChannels).get();
+    if ((existing?.count ?? 0) >= MAX_ALERT_CHANNELS) {
+      throw new LimitError(`At most ${MAX_ALERT_CHANNELS} alert channels are supported`);
+    }
+    const now = new Date().toISOString();
+    const rows = await this.db.insert(alertChannels).values({ ...input, createdAt: now, updatedAt: now }).returning();
+    return rows[0];
+  }
+
+  async updateAlertChannel(id: number, input: Partial<typeof alertChannels.$inferInsert>) {
+    const now = new Date().toISOString();
+    const rows = await this.db
+      .update(alertChannels)
+      .set({ ...input, updatedAt: now })
+      .where(eq(alertChannels.id, id))
+      .returning();
+    if (rows.length > 0 && input.enabled === false) {
+      // Otherwise resuming the channel later would announce outages that are long over.
+      await this.db
+        .update(notifications)
+        .set({ status: "failed", nextAttemptAt: null, lastError: "The channel was paused" })
+        .where(and(eq(notifications.channelId, id), inArray(notifications.status, ["pending", "retry"])));
+      await this.resolveOperationalWarnings(channelWarningKind(id), null, now);
+    }
+    return rows[0];
+  }
+
+  async deleteAlertChannel(id: number) {
+    await this.db.delete(alertChannels).where(eq(alertChannels.id, id));
+    await this.resolveOperationalWarnings(channelWarningKind(id), null, new Date().toISOString());
+  }
+
+  async listHeartbeats() {
+    const [rows, events] = await Promise.all([
+      this.db.select().from(heartbeats).orderBy(asc(heartbeats.id)),
+      this.binding
+        .prepare(
+          `SELECT heartbeat_id AS heartbeatId, kind, occurred_at AS occurredAt, message FROM (
+             SELECT *, ROW_NUMBER() OVER (PARTITION BY heartbeat_id ORDER BY id DESC) AS position FROM heartbeat_events
+           ) WHERE position <= 5 ORDER BY id DESC`,
+        )
+        .all<{ heartbeatId: number; kind: string; occurredAt: string; message: string }>(),
+    ]);
+    return rows.map((row) => ({
+      ...row,
+      events: events.results
+        .filter((event) => event.heartbeatId === row.id)
+        .map(({ kind, occurredAt, message }) => ({ kind, occurredAt, message })),
+    }));
+  }
+
+  async listEnabledHeartbeats() {
+    return this.db.select().from(heartbeats).where(eq(heartbeats.enabled, true));
+  }
+
+  async createHeartbeat(input: { name: string; token: string; periodSeconds: number; graceSeconds: number }) {
+    const existing = await this.db.select({ count: sql<number>`count(*)` }).from(heartbeats).get();
+    if ((existing?.count ?? 0) >= MAX_HEARTBEATS) {
+      throw new LimitError(`At most ${MAX_HEARTBEATS} heartbeats are supported`);
+    }
+    const now = new Date().toISOString();
+    const rows = await this.db
+      .insert(heartbeats)
+      .values({ ...input, watchedSince: now, createdAt: now, updatedAt: now })
+      .returning();
+    return rows[0];
+  }
+
+  async updateHeartbeat(id: number, input: { name: string; periodSeconds: number; graceSeconds: number }) {
+    const rows = await this.db
+      .update(heartbeats)
+      .set({ ...input, updatedAt: new Date().toISOString() })
+      .where(eq(heartbeats.id, id))
+      .returning();
+    return rows[0];
+  }
+
+  /** Pausing and resuming both forget the current state; the schedule restarts on resume. */
+  async setHeartbeatEnabled(id: number, enabled: boolean) {
+    const now = new Date().toISOString();
+    const rows = await this.db
+      .update(heartbeats)
+      .set({ enabled, currentStatus: "unknown", lastFailAt: null, watchedSince: now, updatedAt: now })
+      .where(and(eq(heartbeats.id, id), ne(heartbeats.enabled, enabled)))
+      .returning();
+    return rows[0] ?? (await this.db.select().from(heartbeats).where(eq(heartbeats.id, id)).get());
+  }
+
+  async deleteHeartbeat(id: number) {
+    await this.db.delete(heartbeats).where(eq(heartbeats.id, id));
+  }
+
+  async pingHeartbeat(token: string, failed: boolean, at: string) {
+    const rows = await this.db
+      .update(heartbeats)
+      .set(failed ? { lastFailAt: at } : { lastPingAt: at, lastFailAt: null })
+      .where(eq(heartbeats.token, token))
+      .returning();
+    return rows[0];
+  }
+
+  /**
+   * Applies a state change together with its history entry and alerts. Everything is skipped if the
+   * heartbeat changed since it was read, for example because a ping arrived in the meantime.
+   */
+  async transitionHeartbeat(row: typeof heartbeats.$inferSelect, change: HeartbeatTransition): Promise<void> {
+    const values = [row.id, row.currentStatus, row.lastPingAt, row.lastFailAt, row.watchedSince];
+    const unchanged = (first: number) =>
+      `EXISTS (SELECT 1 FROM heartbeats h WHERE h.id = ?${first} AND h.enabled = 1 AND h.current_status = ?${first + 1}
+         AND h.last_ping_at IS ?${first + 2} AND h.last_fail_at IS ?${first + 3} AND h.watched_since = ?${first + 4})`;
+    const statements: D1PreparedStatement[] = [];
+    if (change.event) {
+      const { kind, message, occurredAt } = change.event;
+      const alertKind = kind === "recovered" ? "recovery" : "down";
+      statements.push(
+        ...this.alertStatements(
+          {
+            siteId: null,
+            incidentId: null,
+            idempotencyKey: `heartbeat_${row.id}_${kind}_${occurredAt.replace(/[^0-9A-Za-z]/g, "")}`,
+            event: { kind: alertKind, name: row.name, url: null, message, occurredAt },
+          },
+          unchanged(7),
+          values,
+        ),
+        this.binding
+          .prepare(
+            `INSERT INTO heartbeat_events (heartbeat_id, kind, occurred_at, message)
+             SELECT ?1, ?6, ?7, ?8 WHERE ${unchanged(1)}`,
+          )
+          .bind(...values, kind, occurredAt, message),
+      );
+    }
+    statements.push(
+      this.binding.prepare(`UPDATE heartbeats SET current_status = ?6 WHERE id = ?1 AND ${unchanged(1)}`).bind(...values, change.status),
+    );
+    await this.binding.batch(statements);
   }
 
   /** Keeps one open warning per site and kind, refreshed while the condition persists. */
@@ -1095,6 +1301,8 @@ export class D1Repository {
       `DELETE FROM site_incidents WHERE id IN (
          SELECT id FROM site_incidents WHERE closed_at IS NOT NULL AND closed_at < ?1 LIMIT ?2)`,
       `DELETE FROM notifications WHERE id IN (SELECT id FROM notifications WHERE created_at < ?1 LIMIT ?2)`,
+      `DELETE FROM heartbeat_events WHERE id IN (
+         SELECT id FROM heartbeat_events WHERE occurred_at < ?1 LIMIT ?2)`,
       `DELETE FROM discovery_runs WHERE id IN (SELECT id FROM discovery_runs WHERE started_at < ?1 LIMIT ?2)`,
       `DELETE FROM operational_warnings WHERE id IN (
          SELECT id FROM operational_warnings WHERE occurred_at < ?1 LIMIT ?2)`,

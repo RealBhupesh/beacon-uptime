@@ -1,13 +1,12 @@
 import { D1Repository } from "./db/repository";
 import { shouldWarnCertificate } from "./domain/certificates";
-import { emailConfigured } from "./domain/config";
 import { decryptSecretJson, importEncryptionKey, type SecretEnvelope } from "./domain/crypto";
+import { evaluateHeartbeat } from "./domain/heartbeats";
 import { mapPool } from "./domain/http";
 import type { JourneyStep } from "./domain/journeys";
+import { deliverNotifications } from "./services/alert-delivery";
 import { executeDueChecks, type DueCheckRow } from "./services/check-executor";
 import { JourneyRunner, openCloudflareJourneyPage } from "./services/journey-runner";
-import { NotificationService } from "./services/notification-service";
-import { ResendMailer } from "./services/resend-mailer";
 import { MonitorScheduler, type MonitorQueueMessage, type ScheduledCheck } from "./services/scheduler";
 import { SiteIncidentService } from "./services/site-incident-service";
 import { TlsCertificateInspector } from "./services/tls-inspector";
@@ -16,10 +15,6 @@ import type { Env } from "./types";
 type ScheduledDueCheck = ScheduledCheck & { row: DueCheckRow };
 
 const outboundFetch = (input: RequestInfo | URL, init?: RequestInit) => fetch(input, init);
-
-export function createMailer(env: Env): ResendMailer {
-  return new ResendMailer(env.RESEND_API_KEY, env.ALERT_EMAIL, env.ALERT_FROM);
-}
 
 async function runNextJourney(env: Env, repository: D1Repository, checkedAt: Date): Promise<void> {
   const [journey] = await repository.listDueJourneys(1);
@@ -112,24 +107,16 @@ async function refreshCertificates(repository: D1Repository, checkedAt: Date): P
   });
 }
 
-async function deliverNotifications(env: Env, repository: D1Repository, checkedAt: Date): Promise<void> {
-  const mailer = createMailer(env);
-  const service = new NotificationService(repository, mailer);
-  // Retry times are computed from the real clock, not from when this run was scheduled.
-  for (const notification of await repository.listDueNotifications(new Date().toISOString())) {
-    const status = await service.deliver(notification);
-    if (status === "sent") {
-      await repository.resolveOperationalWarnings("alert_delivery", null, checkedAt.toISOString());
-    } else if (status === "failed") {
-      const reason = emailConfigured(env)
-        ? "the email provider rejected it. Check RESEND_API_KEY, ALERT_FROM and ALERT_EMAIL."
-        : "email is not configured. Set RESEND_API_KEY, ALERT_EMAIL and ALERT_FROM.";
-      await repository.createOperationalWarning(
-        "alert_delivery",
-        `An alert was not delivered: ${reason}`,
-        null,
-        checkedAt.toISOString(),
-      );
+async function evaluateHeartbeats(repository: D1Repository): Promise<void> {
+  // The real clock, because a late run must not judge a ping against an earlier minute.
+  const now = new Date();
+  for (const heartbeat of await repository.listEnabledHeartbeats()) {
+    const change = evaluateHeartbeat(heartbeat, now);
+    if (!change) continue;
+    try {
+      await repository.transitionHeartbeat(heartbeat, change);
+    } catch (error) {
+      console.error("Heartbeat update failed", { heartbeatId: heartbeat.id, error: String(error) });
     }
   }
 }
@@ -160,6 +147,7 @@ export function createScheduler(env: Env, repository = new D1Repository(env.DB))
         return [];
       },
       runJourneys: (checkedAt) => runNextJourney(env, repository, checkedAt),
+      evaluateHeartbeats: () => evaluateHeartbeats(repository),
       refreshTls: (checkedAt) => refreshCertificates(repository, checkedAt),
       deliverNotifications: (checkedAt) => deliverNotifications(env, repository, checkedAt),
     },

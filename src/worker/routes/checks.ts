@@ -17,6 +17,7 @@ import {
   type ExecutableHttpCheck,
   type HttpCheckResult,
 } from "../services/http-check-runner";
+import { sameOrigin } from "../domain/targets";
 import type { Env } from "../types";
 import { parseId } from "./params";
 
@@ -140,6 +141,19 @@ export function createChecksRoutes(dependencies: Dependencies = {}) {
       const checkId = parseId(context.req.param("checkId"));
       const body = await context.req.json();
       const input = validateApiCheckInput(body);
+      const current = await context.var.repository.getHttpCheck(checkId);
+      if (!current || current.siteId !== parseId(context.req.param("siteId")) || current.kind !== "manual") {
+        return context.json({ error: "API test not found" }, 404);
+      }
+      const replacesCredentials = "auth" in body || "secretHeaders" in body;
+      if (
+        !replacesCredentials &&
+        !sameOrigin(current.url, input.url) &&
+        (await context.var.repository.getHttpCheckSecret(checkId))
+      ) {
+        // Otherwise saved credentials would be sent to a host they were never entered for.
+        return context.json({ error: "Enter the credentials again to use them with a different host" }, 400);
+      }
       const envelope = await sealSecrets(context.env, input);
       const check = await context.var.repository.updateHttpCheck(checkId, {
         name: input.name,
@@ -153,7 +167,7 @@ export function createChecksRoutes(dependencies: Dependencies = {}) {
       if (!check) return context.json({ error: "Check not found" }, 404);
       if (envelope) {
         await context.var.repository.saveHttpCheckSecret(checkId, JSON.stringify(envelope), envelope.version);
-      } else if ("auth" in body || "secretHeaders" in body) {
+      } else if (replacesCredentials) {
         // Explicitly submitted empty credentials remove the stored ones; omitting them keeps them.
         await context.var.repository.deleteHttpCheckSecret(checkId);
       }

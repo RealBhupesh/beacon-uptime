@@ -32,6 +32,7 @@ export interface SchedulerRepository {
 interface SchedulerRunners {
   runChecks(checks: ScheduledCheck[], checkedAt: Date): Promise<unknown[]>;
   runJourneys?(checkedAt: Date): Promise<void>;
+  evaluateHeartbeats?(): Promise<void>;
   refreshTls?(checkedAt: Date): Promise<void>;
   deliverNotifications?(checkedAt: Date): Promise<void>;
 }
@@ -111,6 +112,7 @@ export class MonitorScheduler {
       // Only a completed pass counts as alive; /api/health reports the age of this timestamp.
       await this.repository.recordHeartbeat?.(now.toISOString());
     });
+    await this.step("heartbeats", () => this.runners.evaluateHeartbeats?.());
     await this.step("notifications", () => this.runners.deliverNotifications?.(now));
     await this.step("tls", () => this.runners.refreshTls?.(now));
     await this.step("hourly", () => this.runHourly(now));

@@ -283,12 +283,55 @@ export const journeyResults = sqliteTable(
   ],
 );
 
+/** Slack, Discord and webhook destinations. The envelope holds the encrypted webhook URL. */
+export const alertChannels = sqliteTable("alert_channels", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", { enum: ["slack", "discord", "webhook"] }).notNull(),
+  name: text("name").notNull(),
+  host: text("host").notNull(),
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+  envelopeJson: text("envelope_json").notNull(),
+  lastDeliveredAt: text("last_delivered_at"),
+  lastError: text("last_error"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+/** Jobs that report to Beacon. Unrelated to the scheduler heartbeat in system_state. */
+export const heartbeats = sqliteTable("heartbeats", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  token: text("token").notNull().unique(),
+  periodSeconds: integer("period_seconds").notNull(),
+  graceSeconds: integer("grace_seconds").notNull(),
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+  currentStatus: text("current_status", { enum: ["healthy", "down", "unknown"] }).notNull().default("unknown"),
+  lastPingAt: text("last_ping_at"),
+  lastFailAt: text("last_fail_at"),
+  watchedSince: text("watched_since").notNull(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const heartbeatEvents = sqliteTable(
+  "heartbeat_events",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    heartbeatId: integer("heartbeat_id").notNull().references(() => heartbeats.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: ["missed", "failed", "recovered"] }).notNull(),
+    occurredAt: text("occurred_at").notNull(),
+    message: text("message").notNull(),
+  },
+  (table) => [index("heartbeat_events_time_idx").on(table.heartbeatId, table.occurredAt)],
+);
+
 export const notifications = sqliteTable(
   "notifications",
   {
     id: integer("id").primaryKey({ autoIncrement: true }),
     siteId: integer("site_id").references(() => sites.id, { onDelete: "set null" }),
     incidentId: integer("incident_id").references(() => siteIncidents.id, { onDelete: "set null" }),
+    channelId: integer("channel_id").references(() => alertChannels.id, { onDelete: "cascade" }),
     kind: text("kind", { enum: ["down", "recovery", "certificate"] }).notNull(),
     idempotencyKey: text("idempotency_key").notNull(),
     status: text("status", { enum: ["pending", "sent", "retry", "failed"] }).notNull(),
@@ -302,6 +345,7 @@ export const notifications = sqliteTable(
   (table) => [
     uniqueIndex("notifications_idempotency_idx").on(table.idempotencyKey),
     index("notifications_due_idx").on(table.status, table.nextAttemptAt),
+    index("notifications_channel_idx").on(table.channelId),
   ],
 );
 
