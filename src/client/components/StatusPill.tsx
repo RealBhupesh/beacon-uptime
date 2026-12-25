@@ -9,8 +9,14 @@ const states = {
   paused: { label: "Paused", icon: CirclePause },
 };
 
-export function StatusPill({ status, enabled = true }: { status: HealthState; enabled?: boolean }) {
+interface StatusPillProps {
+  status: HealthState;
+  enabled?: boolean;
+  labels?: Partial<Record<HealthState, string>>;
+}
+
+export function StatusPill({ status, enabled = true, labels }: StatusPillProps) {
   const state = enabled ? status : "paused";
   const { label, icon: Icon } = states[state];
-  return <span className={`status-pill status-${state}`}><Icon size={14} />{label}</span>;
+  return <span className={`status-pill status-${state}`}><Icon size={14} />{(enabled && labels?.[status]) || label}</span>;
 }

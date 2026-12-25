@@ -18,6 +18,9 @@ const requiredTables = [
   "journeyResults",
   "notifications",
   "operationalWarnings",
+  "alertChannels",
+  "heartbeats",
+  "heartbeatEvents",
 ];
 
 describe("site-centered schema", () => {

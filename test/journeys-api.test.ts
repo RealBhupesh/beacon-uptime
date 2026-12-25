@@ -12,6 +12,7 @@ function repository(): JourneysRouteRepository {
     deleteJourney: vi.fn(),
     replaceJourneySteps: vi.fn(),
     saveJourneySecret: vi.fn(),
+    deleteJourneySecret: vi.fn(),
     getJourney: vi.fn().mockResolvedValue({
       id: 3,
       siteId: 1,

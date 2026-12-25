@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-const system = { lastRunAt: new Date().toISOString(), schedulerHealthy: true, emailConfigured: true, encryptionConfigured: true, warnings: [] };
+const system = { lastRunAt: new Date().toISOString(), schedulerHealthy: true, emailConfigured: true, alertChannels: 0, lateHeartbeats: [], encryptionConfigured: true, warnings: [] };
 
 test("logs in and renders the empty control room", async ({ page }) => {
   let authenticated = false;
@@ -93,7 +93,7 @@ test("shows why an action failed and returns to login when the session expires",
   });
 
   await page.goto("/");
-  await expect(page.getByText("Email alerts are off")).toBeVisible();
+  await expect(page.getByText("Alerts are off")).toBeVisible();
   await expect(page.getByText("Checks are not running")).toBeVisible();
 
   await page.getByRole("button", { name: "Add site" }).click();
