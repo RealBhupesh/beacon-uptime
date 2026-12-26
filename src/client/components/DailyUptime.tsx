@@ -5,7 +5,7 @@ import { formatUptime } from "../lib/format";
 const DAYS = 30;
 
 /** Days are UTC buckets, matching how the Worker aggregates them. */
-export function DailyUptime({ daily }: { daily: SiteDetailData["daily"] }) {
+export function DailyBars({ daily }: { daily: SiteDetailData["daily"] }) {
   const byDay = new Map(daily.map((entry) => [entry.day, entry]));
   const today = new Date();
   const days = Array.from({ length: DAYS }, (_, index) => {
@@ -21,17 +21,29 @@ export function DailyUptime({ daily }: { daily: SiteDetailData["daily"] }) {
     };
   });
   return (
+    <ol className="daily-bars">
+      {days.map((day) => <li key={day.day} className={`daily-${day.state}`} title={day.title}><span className="sr-only">{day.title}</span></li>)}
+    </ol>
+  );
+}
+
+export function DailyLegend() {
+  return (
+    <div className="daily-legend">
+      <span><i className="daily-full" /> 100%</span>
+      <span><i className="daily-partial" /> 99% or more</span>
+      <span><i className="daily-outage" /> Below 99%</span>
+      <span><i className="daily-none" /> No data</span>
+    </div>
+  );
+}
+
+export function DailyUptime({ daily }: { daily: SiteDetailData["daily"] }) {
+  return (
     <section className="history-panel daily-panel">
       <div className="panel-heading"><div><p className="eyebrow">Last 30 days</p><h2>Daily availability</h2></div></div>
-      <ol className="daily-bars">
-        {days.map((day) => <li key={day.day} className={`daily-${day.state}`} title={day.title}><span className="sr-only">{day.title}</span></li>)}
-      </ol>
-      <div className="daily-legend">
-        <span><i className="daily-full" /> 100%</span>
-        <span><i className="daily-partial" /> 99% or more</span>
-        <span><i className="daily-outage" /> Below 99%</span>
-        <span><i className="daily-none" /> No data</span>
-      </div>
+      <DailyBars daily={daily} />
+      <DailyLegend />
     </section>
   );
 }

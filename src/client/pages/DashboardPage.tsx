@@ -135,7 +135,8 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
             {data?.sites.map((site) => (
               <article className={`monitor-card ${site.enabled && site.current_status === "down" ? "monitor-down" : ""}`} key={site.id}>
                 <div className="monitor-card-head">
-                  <StatusPill status={site.current_status} enabled={Boolean(site.enabled)} />
+                  <StatusPill status={site.current_status} enabled={Boolean(site.enabled)} maintenance={Boolean(site.maintenance_until)} />
+                  {Boolean(site.enabled) && site.slow_since && <span className="status-pill status-degraded">Slow</span>}
                   <button
                     className={`toggle ${site.enabled ? "toggle-on" : ""}`}
                     onClick={() => toggleSite.mutate({ id: site.id, enabled: !site.enabled })}

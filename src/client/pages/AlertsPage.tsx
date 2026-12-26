@@ -1,9 +1,12 @@
+import { describeRules } from "../lib/rules";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { formatDistanceToNow } from "date-fns";
-import { BellRing, Pause, Pencil, Play, Plus, Save, Send, Trash2 } from "lucide-react";
+import { BellRing, ListFilter, Pause, Pencil, Play, Plus, Save, Send, Trash2 } from "lucide-react";
 import { useRef, useState, type FormEvent } from "react";
+import { AlertSettingsForm } from "../components/AlertSettingsForm";
+import { RulesForm } from "../components/RulesForm";
 import { WorkspaceHeader } from "../components/WorkspaceHeader";
-import { api, type AlertChannel, type DashboardData } from "../lib/api";
+import { api, type AlertChannel, type AlertRules, type DashboardData } from "../lib/api";
 
 const kinds = {
   slack: { label: "Slack", placeholder: "https://hooks.slack.com/services/…", help: "In Slack, create an app with an incoming webhook for the channel you want." },
@@ -19,7 +22,7 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
   const [form, setForm] = useState(emptyForm);
   const channels = useQuery({
     queryKey: ["channels"],
-    queryFn: () => api<{ channels: AlertChannel[] }>("/api/channels"),
+    queryFn: () => api<{ channels: AlertChannel[]; email?: { rules: AlertRules } }>("/api/channels"),
     refetchInterval: 30_000,
   });
   const dashboard = useQuery({ queryKey: ["dashboard"], queryFn: () => api<DashboardData>("/api/dashboard") });
@@ -58,6 +61,16 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
     },
   });
 
+  const [rulesFor, setRulesFor] = useState<number | "email" | null>(null);
+  const saveRules = useMutation({
+    mutationFn: ({ target, rules }: { target: number | "email"; rules: AlertRules }) =>
+      api(`/api/channels/${target}/rules`, { method: "PUT", body: JSON.stringify(rules) }),
+    onSuccess: async () => {
+      setRulesFor(null);
+      await refresh();
+    },
+  });
+
   const list = channels.data?.channels ?? [];
   const editing = form.id !== null;
   const error = channels.error ?? test.error ?? toggle.error ?? remove.error;
@@ -68,6 +81,25 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
     setForm({ ...emptyForm, id: channel.id, kind: channel.kind, name: channel.name });
     formElement.current?.scrollIntoView({ block: "center" });
   }
+
+  const rulesButton = (target: number | "email", name: string) => (
+    <button className="icon-button" aria-expanded={rulesFor === target} aria-label={`Rules for ${name}`} title="Rules" onClick={() => {
+      saveRules.reset();
+      setRulesFor(rulesFor === target ? null : target);
+    }}><ListFilter size={14} /></button>
+  );
+  const rulesEditor = (target: number | "email", name: string, rules?: AlertRules) =>
+    rulesFor === target && (
+      <RulesForm
+        name={name}
+        rules={rules}
+        sites={dashboard.data?.sites ?? []}
+        busy={saveRules.isPending}
+        error={saveRules.error?.message}
+        onSave={(next) => saveRules.mutate({ target, rules: next })}
+        onCancel={() => setRulesFor(null)}
+      />
+    );
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -82,11 +114,12 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
           <div>
             <p className="eyebrow">Alerts</p>
             <h1>Know first.</h1>
-            <p>Every outage, recovery, expiring certificate and missed job goes to all active channels.</p>
+            <p>Outages, recoveries, slowdowns, expiring certificates and domains, and missed jobs. Every channel gets everything until you set rules for it.</p>
           </div>
         </section>
 
         <div className="builder-grid">
+          <div className="panel-stack">
           <form className="builder-panel" onSubmit={submit} ref={formElement}>
             <p className="eyebrow">{editing ? "Edit channel" : "New channel"}</p>
             <h2>{editing ? "Change this channel." : "Add a channel."}</h2>
@@ -108,6 +141,8 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
               {editing && <button type="button" className="button button-secondary" onClick={() => setForm(emptyForm)}>Cancel</button>}
             </div>
           </form>
+          <AlertSettingsForm />
+          </div>
 
           <section className="saved-panel">
             <div className="panel-heading"><div><p className="eyebrow">Destinations</p><h2>{channels.data ? list.length : "—"} {list.length === 1 ? "channel" : "channels"}</h2></div><BellRing size={22} /></div>
@@ -116,6 +151,9 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
                 <article className="saved-request">
                   <div><span className="method-chip">Email</span><strong>Email</strong><code>{emailOn ? "Sent through Resend" : "Set RESEND_API_KEY, ALERT_EMAIL and ALERT_FROM on the Worker"}</code></div>
                   <span className={`status-pill status-${emailOn ? "healthy" : "paused"}`}>{emailOn ? "On" : "Off"}</span>
+                  {emailOn && <p className="rules-line">{describeRules(channels.data?.email?.rules)}</p>}
+                  {emailOn && <div className="saved-actions">{rulesButton("email", "Email")}</div>}
+                  {rulesEditor("email", "Email", channels.data?.email?.rules)}
                 </article>
               )}
               {list.map((channel) => (
@@ -125,13 +163,16 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
                     <code>{channel.host}{channel.lastDeliveredAt ? ` · delivered ${formatDistanceToNow(new Date(channel.lastDeliveredAt), { addSuffix: true })}` : " · nothing sent yet"}</code>
                   </div>
                   <span className={`status-pill status-${!channel.enabled ? "paused" : channel.lastError ? "down" : "healthy"}`}>{!channel.enabled ? "Paused" : channel.lastError ? "Failing" : "On"}</span>
+                  <p className="rules-line">{describeRules(channel.rules)}</p>
                   {channel.lastError && <p className="form-error saved-message">{channel.lastError}</p>}
                   <div className="saved-actions">
                     <button className="button button-secondary" onClick={() => test.mutate(channel.id)} disabled={test.isPending}><Send size={14} /> {test.isPending && test.variables === channel.id ? "Sending…" : "Send test"}</button>
+                    {rulesButton(channel.id, channel.name)}
                     <button className="icon-button" onClick={() => edit(channel)} aria-label={`Edit ${channel.name}`}><Pencil size={14} /></button>
                     <button className="icon-button" onClick={() => toggle.mutate({ id: channel.id, enabled: !channel.enabled })} aria-label={`${channel.enabled ? "Pause" : "Resume"} ${channel.name}`}>{channel.enabled ? <Pause size={14} /> : <Play size={14} />}</button>
                     <button className="icon-button icon-danger" onClick={() => window.confirm(`Delete ${channel.name}? It will stop receiving alerts.`) && remove.mutate(channel.id)} aria-label={`Delete ${channel.name}`}><Trash2 size={14} /></button>
                   </div>
+                  {rulesEditor(channel.id, channel.name, channel.rules)}
                 </article>
               ))}
             </div>

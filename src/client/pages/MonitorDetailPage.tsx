@@ -12,6 +12,8 @@ import {
   ShieldAlert,
   Trash2,
   TriangleAlert,
+  Turtle,
+  Wrench,
 } from "lucide-react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { format, formatDistanceToNow } from "date-fns";
@@ -19,8 +21,10 @@ import { useState } from "react";
 import { api, type SiteDetailData } from "../lib/api";
 import { formatUptime } from "../lib/format";
 import { ApiTestsTab } from "../components/ApiTestsTab";
+import { DomainPanel } from "../components/DomainPanel";
 import { DailyUptime } from "../components/DailyUptime";
 import { EndpointTab } from "../components/EndpointTab";
+import { EvidenceDialog } from "../components/EvidenceDialog";
 import { IncidentsTab } from "../components/IncidentsTab";
 import { JourneysTab } from "../components/JourneysTab";
 import { LatencyChart } from "../components/LatencyChart";
@@ -63,6 +67,7 @@ export function MonitorDetailPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<Tab>("overview");
+  const [evidenceId, setEvidenceId] = useState<number | null>(null);
   const detail = useQuery({
     queryKey: ["site", id],
     queryFn: () => api<SiteDetailData>(`/api/sites/${id}`),
@@ -92,7 +97,7 @@ export function MonitorDetailPage() {
       </div>
     );
   }
-  const { site, checks, discoveryCandidates, journeys, incidents, warnings, results, daily } = detail.data;
+  const { site, checks, discoveryCandidates, journeys, incidents, warnings, results, daily, maintenanceUntil, domain } = detail.data;
   const enabledChecks = checks.filter((check) => check.enabled);
   const healthyChecks = enabledChecks.filter((check) => check.currentStatus === "healthy").length;
   const primary = checks.find((check) => check.kind === "primary");
@@ -108,7 +113,7 @@ export function MonitorDetailPage() {
           <span className="nav-active">{checks.length} {checks.length === 1 ? "check" : "checks"}</span>
           <span>{journeys.length} {journeys.length === 1 ? "journey" : "journeys"}</span>
         </nav>
-        <StatusPill status={site.currentStatus} enabled={site.enabled} />
+        <StatusPill status={site.currentStatus} enabled={site.enabled} maintenance={Boolean(maintenanceUntil)} />
       </header>
 
       <main className="detail-page">
@@ -128,6 +133,12 @@ export function MonitorDetailPage() {
 
         {actionError && <p className="form-error action-message" role="alert">{actionError.message}</p>}
 
+        {maintenanceUntil && (
+          <section className="warning-strip maintenance-strip" role="status"><Wrench size={18} /><div><strong>Maintenance in progress</strong><span>No outage alerts until {format(new Date(maintenanceUntil), "MMM d, HH:mm")}.</span></div></section>
+        )}
+        {site.slowSince && (
+          <section className="warning-strip" role="status"><Turtle size={18} /><div><strong>Slower than usual</strong><span>The site is up, but has been well above its normal response time since {format(new Date(site.slowSince), "MMM d, HH:mm")}.</span></div></section>
+        )}
         {warnings.length > 0 && (
           <section className="warning-strip">
             <TriangleAlert size={18} />
@@ -150,7 +161,7 @@ export function MonitorDetailPage() {
                 <article><span>Enabled checks</span><strong>{enabledChecks.length}</strong><small>{healthyChecks} healthy at last check</small></article>
                 <article><span>30-day uptime</span><strong>{uptime === null ? "—" : <>{formatUptime(uptime)}<em>%</em></>}</strong><small>{total.toLocaleString()} scheduled results</small></article>
                 <article><span>Latest response</span><strong>{primary?.lastLatencyMs ?? "—"}<em>ms</em></strong><small>{primary?.name ?? "No result yet"}</small></article>
-                <article><span>Open incidents</span><strong>{incidents.filter((incident) => !(incident.closed_at ?? incident.closedAt)).length}</strong><small>grouped at site level</small></article>
+                <article><span>Open incidents</span><strong>{incidents.filter((incident) => !incident.closed_at).length}</strong><small>grouped at site level</small></article>
               </section>
 
               <section className="detail-grid">
@@ -164,11 +175,12 @@ export function MonitorDetailPage() {
               </section>
 
               <DailyUptime daily={daily} />
+              <DomainPanel site={site} domain={domain} />
 
               <section className="history-panel">
-                <div className="panel-heading"><div><p className="eyebrow">Observation log</p><h2>Recent signals</h2></div><span>Manual tests excluded from uptime</span></div>
+                <div className="panel-heading"><div><p className="eyebrow">Observation log</p><h2>Recent signals</h2></div><span>Manual tests and maintenance are not counted</span></div>
                 <div className="table-wrap"><table><thead><tr><th>Time</th><th>Check</th><th>Mode</th><th>Result</th><th>HTTP</th><th>Latency</th></tr></thead><tbody>
-                  {results.slice(0, 50).map((result) => <tr key={result.id}><td>{format(new Date(result.checked_at), "MMM d, HH:mm:ss")}</td><td>{result.check_name}</td><td><span className="mode-chip">{result.manual ? "Manual" : "Scheduled"}</span></td><td><span className={`text-${result.state === "healthy" ? "up" : result.state === "down" ? "down" : "warn"}`} title={result.message}>{result.state}</span></td><td>{result.status_code ?? "—"}</td><td>{result.latency_ms} ms</td></tr>)}
+                  {results.slice(0, 50).map((result) => <tr key={result.id}><td>{format(new Date(result.checked_at), "MMM d, HH:mm:ss")}</td><td>{result.check_name}</td><td><span className="mode-chip">{result.maintenance ? "Maintenance" : result.manual ? "Manual" : "Scheduled"}</span></td><td><button className="link-button" onClick={() => setEvidenceId(result.id)} aria-label={`Details of ${result.check_name}: ${result.state}`}><span className={`text-${result.state === "healthy" ? "up" : result.state === "down" ? "down" : "warn"}`} title={result.message}>{result.state}</span></button></td><td>{result.status_code ?? "—"}</td><td>{result.latency_ms} ms</td></tr>)}
                 </tbody></table></div>
                 {results.length === 0 && <div className="compact-empty"><strong>No results yet</strong><p>The first scheduled check runs within a minute.</p></div>}
               </section>
@@ -180,6 +192,7 @@ export function MonitorDetailPage() {
           {activeTab === "incidents" && <IncidentsTab incidents={incidents} />}
           {activeTab === "settings" && <SiteSettingsTab site={site} />}
         </div>
+        {evidenceId !== null && <EvidenceDialog siteId={site.id} resultId={evidenceId} onClose={() => setEvidenceId(null)} />}
       </main>
     </div>
   );

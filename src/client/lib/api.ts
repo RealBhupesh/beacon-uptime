@@ -13,6 +13,8 @@ export interface SiteSummary {
   check_count: number;
   uptime30d: number | null;
   recent_latency: number[];
+  slow_since?: string | null;
+  maintenance_until?: string | null;
 }
 
 export interface DashboardData {
@@ -31,8 +33,83 @@ export interface DashboardData {
     alertChannels: number;
     lateHeartbeats: string[];
     encryptionConfigured: boolean;
+    regionsAvailable?: boolean;
     warnings: Array<{ id: number; kind: string; message: string; occurredAt: string }>;
   };
+}
+
+export interface SessionUser {
+  kind: "owner" | "user" | "key";
+  name: string;
+  role: "admin" | "viewer";
+}
+
+export interface AlertRules {
+  /** null means every site, including ones added later. */
+  siteIds: number[] | null;
+  jobs: boolean;
+  summary: boolean;
+  quiet: { start: string; end: string; timeZone: string } | null;
+}
+
+export interface AlertSettings {
+  reminderMinutes: number;
+  summary: { enabled: boolean; weekday: number; hour: number; timeZone: string };
+}
+
+export interface MaintenanceWindow {
+  id: number;
+  name: string;
+  allSites: boolean;
+  siteIds: number[];
+  startLocal: string;
+  timeZone: string;
+  durationMinutes: number;
+  repeat: "none" | "daily" | "weekly";
+  announce: boolean;
+  enabled: boolean;
+  activeUntil: string | null;
+  nextStart: string | null;
+}
+
+export interface SiteIncident {
+  id: number;
+  opened_at: string;
+  closed_at: string | null;
+  cause: string;
+  opening_message: string;
+  acknowledged_at?: string | null;
+  acknowledged_by?: string | null;
+  root_cause?: string | null;
+  affected_checks?: string;
+  events?: Array<{ kind: string; occurred_at: string; message: string; name: string | null }>;
+  notes?: Array<{ id: number; author: string; body: string; public: number; created_at: string }>;
+}
+
+export interface CheckEvidence {
+  id: number;
+  checkName: string;
+  url: string;
+  method: string;
+  checkedAt: string;
+  state: HealthState;
+  message: string;
+  statusCode: number | null;
+  latencyMs: number;
+  assertionsJson: string;
+  excerpt: string | null;
+}
+
+export type PublicStatus = "operational" | "degraded" | "outage" | "maintenance" | "unknown";
+
+export interface StatusPageData {
+  title: string;
+  description: string;
+  updatedAt: string;
+  overall: PublicStatus;
+  sites: Array<{ name: string; status: PublicStatus; uptime30d: number | null; daily: SiteDetailData["daily"] }>;
+  incidents: Array<{ site: string; openedAt: string; closedAt: string | null; updates: Array<{ body: string; createdAt: string }> }>;
+  maintenance: Array<{ name: string; sites: string[]; activeUntil: string | null; startsAt: string | null; durationMinutes: number }>;
 }
 
 export interface AlertChannel {
@@ -43,12 +120,14 @@ export interface AlertChannel {
   enabled: boolean;
   lastDeliveredAt: string | null;
   lastError: string | null;
+  rules?: AlertRules;
 }
 
 export interface Heartbeat {
   id: number;
   name: string;
-  token: string;
+  /** null for people who may only look. */
+  token: string | null;
   periodSeconds: number;
   graceSeconds: number;
   enabled: boolean;
@@ -63,6 +142,10 @@ export interface SiteInput {
   certificateWarningDays: number;
   sandboxHosts: string[];
   discoveryEnabled: boolean;
+  slowFactor?: number;
+  domainMonitoring?: boolean;
+  dnsAddresses?: boolean;
+  regions?: string[];
 }
 
 export interface SiteDetailData {
@@ -77,7 +160,21 @@ export interface SiteDetailData {
     certificateWarningDays: number;
     sandboxHostsJson: string;
     discoveryEnabled: boolean;
+    slowFactor?: number;
+    slowSince?: string | null;
+    domainMonitoring?: boolean;
+    dnsAddresses?: boolean;
+    regionsJson?: string;
   };
+  maintenanceUntil?: string | null;
+  domain?: {
+    zone: string | null;
+    expiresAt: string | null;
+    expiryError: string | null;
+    recordsJson: string;
+    dnsCheckedAt: string | null;
+    dnsError: string | null;
+  } | null;
   checks: Array<{
     id: number;
     siteId: number;
@@ -115,9 +212,10 @@ export interface SiteDetailData {
     lastDurationMs: number | null;
     lastMessage: string | null;
     secretsConfigured: boolean;
+    evidence?: Array<{ id: number; createdAt: string }>;
     steps: Array<{ id: number; position: number; type: string; configJson: string }>;
   }>;
-  incidents: Array<Record<string, unknown>>;
+  incidents: SiteIncident[];
   warnings: Array<{ id: number; kind: string; message: string; occurredAt: string }>;
   daily: Array<{ day: string; total: number; up: number }>;
   results: Array<{
@@ -127,6 +225,7 @@ export interface SiteDetailData {
     check_kind: string;
     checked_at: string;
     manual: number;
+    maintenance?: number;
     state: HealthState;
     reason: string;
     message: string;

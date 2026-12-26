@@ -23,7 +23,7 @@ test("logs in and renders the empty control room", async ({ page }) => {
   });
 
   await page.goto("/");
-  await page.getByLabel("Admin password").fill("correct horse battery staple");
+  await page.getByLabel("Password").fill("correct horse battery staple");
   await page.getByRole("button", { name: "Enter control room" }).click();
 
   await expect(page.getByRole("heading", { name: "Infrastructure, clearly monitored." })).toBeVisible();
@@ -106,12 +106,12 @@ test("shows why an action failed and returns to login when the session expires",
 
   authenticated = false;
   await page.getByRole("button", { name: "Send a test alert" }).click();
-  await expect(page.getByLabel("Admin password")).toBeVisible();
+  await expect(page.getByLabel("Password")).toBeVisible();
 });
 
 test("explains an unavailable backend instead of asking for a password", async ({ page }) => {
   await page.route("**/api/**", (route) => route.fulfill({ status: 503, json: { error: "Beacon is not configured: SESSION_SECRET is missing" } }));
   await page.goto("/");
   await expect(page.getByText("SESSION_SECRET is missing")).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByLabel("Admin password")).toBeHidden();
+  await expect(page.getByLabel("Password")).toBeHidden();
 });
