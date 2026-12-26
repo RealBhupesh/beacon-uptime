@@ -46,6 +46,10 @@ export const incidents = sqliteTable(
     closedAt: text("closed_at"),
     cause: text("cause").notNull(),
     openingMessage: text("opening_message").notNull(),
+    acknowledgedAt: text("acknowledged_at"),
+    acknowledgedBy: text("acknowledged_by"),
+    rootCause: text("root_cause"),
+    lastReminderAt: text("last_reminder_at"),
   },
   (table) => [index("incidents_monitor_time_idx").on(table.monitorId, table.openedAt)],
 );
@@ -79,6 +83,12 @@ export const sites = sqliteTable("sites", {
   certificateError: text("certificate_error"),
   sandboxHostsJson: text("sandbox_hosts_json").notNull().default("[]"),
   discoveryEnabled: integer("discovery_enabled", { mode: "boolean" }).notNull().default(true),
+  statusVisible: integer("status_visible", { mode: "boolean" }).notNull().default(false),
+  slowFactor: integer("slow_factor").notNull().default(3),
+  slowSince: text("slow_since"),
+  domainMonitoring: integer("domain_monitoring", { mode: "boolean" }).notNull().default(true),
+  dnsAddresses: integer("dns_addresses", { mode: "boolean" }).notNull().default(false),
+  regionsJson: text("regions_json").notNull().default("[]"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
@@ -134,6 +144,7 @@ export const httpCheckResults = sqliteTable(
     latencyMs: integer("latency_ms").notNull(),
     assertionsJson: text("assertions_json").notNull().default("[]"),
     excerpt: text("excerpt"),
+    maintenance: integer("maintenance", { mode: "boolean" }).notNull().default(false),
   },
   (table) => [
     uniqueIndex("http_check_results_run_key_idx").on(table.runKey),
@@ -291,6 +302,7 @@ export const alertChannels = sqliteTable("alert_channels", {
   host: text("host").notNull(),
   enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
   envelopeJson: text("envelope_json").notNull(),
+  rulesJson: text("rules_json").notNull().default("{}"),
   lastDeliveredAt: text("last_delivered_at"),
   lastError: text("last_error"),
   createdAt: text("created_at").notNull(),
@@ -332,7 +344,7 @@ export const notifications = sqliteTable(
     siteId: integer("site_id").references(() => sites.id, { onDelete: "set null" }),
     incidentId: integer("incident_id").references(() => siteIncidents.id, { onDelete: "set null" }),
     channelId: integer("channel_id").references(() => alertChannels.id, { onDelete: "cascade" }),
-    kind: text("kind", { enum: ["down", "recovery", "certificate"] }).notNull(),
+    kind: text("kind", { enum: ["down", "recovery", "certificate", "reminder", "slow", "domain", "dns", "summary"] }).notNull(),
     idempotencyKey: text("idempotency_key").notNull(),
     status: text("status", { enum: ["pending", "sent", "retry", "failed"] }).notNull(),
     payloadJson: text("payload_json").notNull(),
@@ -384,3 +396,93 @@ export const loginAttempts = sqliteTable("login_attempts", {
   attempts: integer("attempts").notNull(),
   windowStartedAt: text("window_started_at").notNull(),
 });
+
+export const incidentNotes = sqliteTable(
+  "incident_notes",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    incidentId: integer("incident_id").notNull().references(() => siteIncidents.id, { onDelete: "cascade" }),
+    author: text("author").notNull(),
+    body: text("body").notNull(),
+    public: integer("public", { mode: "boolean" }).notNull().default(false),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("incident_notes_incident_idx").on(table.incidentId)],
+);
+
+/** Start times are local to the window's time zone, so repeats survive daylight saving changes. */
+export const maintenanceWindows = sqliteTable("maintenance_windows", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  allSites: integer("all_sites", { mode: "boolean" }).notNull().default(false),
+  siteIdsJson: text("site_ids_json").notNull().default("[]"),
+  startLocal: text("start_local").notNull(),
+  timeZone: text("time_zone").notNull(),
+  durationMinutes: integer("duration_minutes").notNull(),
+  repeat: text("repeat", { enum: ["none", "daily", "weekly"] }).notNull().default("none"),
+  announce: integer("announce", { mode: "boolean" }).notNull().default(true),
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const journeyEvidence = sqliteTable(
+  "journey_evidence",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    journeyId: integer("journey_id").notNull().references(() => journeys.id, { onDelete: "cascade" }),
+    runKey: text("run_key").notNull().unique(),
+    imageBase64: text("image_base64").notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("journey_evidence_journey_idx").on(table.journeyId)],
+);
+
+export const siteDomains = sqliteTable("site_domains", {
+  siteId: integer("site_id").primaryKey().references(() => sites.id, { onDelete: "cascade" }),
+  host: text("host").notNull(),
+  zone: text("zone"),
+  expiresAt: text("expires_at"),
+  expiryCheckedAt: text("expiry_checked_at"),
+  expiryError: text("expiry_error"),
+  alertedThreshold: integer("alerted_threshold"),
+  recordsJson: text("records_json").notNull().default("{}"),
+  pendingJson: text("pending_json").notNull().default("{}"),
+  dnsCheckedAt: text("dns_checked_at"),
+  dnsError: text("dns_error"),
+});
+
+export const users = sqliteTable("users", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  username: text("username").notNull().unique(),
+  name: text("name").notNull(),
+  role: text("role", { enum: ["admin", "viewer"] }).notNull(),
+  passwordHash: text("password_hash").notNull(),
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+  sessionVersion: integer("session_version").notNull().default(1),
+  lastLoginAt: text("last_login_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const apiKeys = sqliteTable("api_keys", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  role: text("role", { enum: ["admin", "viewer"] }).notNull(),
+  prefix: text("prefix").notNull(),
+  keyHash: text("key_hash").notNull().unique(),
+  createdBy: text("created_by").notNull(),
+  lastUsedAt: text("last_used_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const auditLog = sqliteTable(
+  "audit_log",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    occurredAt: text("occurred_at").notNull(),
+    actor: text("actor").notNull(),
+    action: text("action").notNull(),
+    target: text("target"),
+  },
+  (table) => [index("audit_log_time_idx").on(table.occurredAt)],
+);

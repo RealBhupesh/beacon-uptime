@@ -25,7 +25,7 @@ beforeAll(async () => {
 });
 afterAll(() => dispose());
 beforeEach(async () => {
-  await env.DB.batch(["login_attempts", "sites", "system_state", "alert_channels", "heartbeats", "notifications", "operational_warnings"].map((t) => env.DB.prepare(`DELETE FROM ${t}`)));
+  await env.DB.batch(["login_attempts", "sites", "system_state", "alert_channels", "heartbeats", "notifications", "operational_warnings", "journey_evidence", "maintenance_windows", "users", "api_keys", "audit_log"].map((t) => env.DB.prepare(`DELETE FROM ${t}`)));
   vi.stubGlobal("fetch", vi.fn(async () => new Response("ok")));
 });
 
@@ -301,5 +301,236 @@ describe("heartbeats API", () => {
     expect((await status()).currentStatus).toBe("unknown");
     expect((await send(`/api/heartbeats/${id}`, { method: "DELETE", cookie })).status).toBe(204);
     expect((await send(`/api/ping/${token}`)).status).toBe(404);
+  });
+});
+
+const json = async <T = Record<string, never>>(response: Response) => (await response.json()) as T;
+const addSite = async (cookie: string, name = "Shop") =>
+  json<{ site: { id: number } }>(await send("/api/sites", { method: "POST", cookie, body: { name, primaryUrl: `https://${name.toLowerCase()}.example`, discoveryEnabled: false } }));
+
+describe("team and API keys", () => {
+  const member = { username: "ada", name: "Ada", role: "viewer", password: "a long enough password" };
+  const signIn = async (username: string, secret: string) => {
+    const response = await send("/api/auth/login", { method: "POST", body: { username, password: secret } });
+    return { status: response.status, cookie: response.headers.get("set-cookie")?.split(";")[0] };
+  };
+
+  it("lets viewers look but not change anything, and applies changes at once", async () => {
+    const owner = await login();
+    const created = await json<{ id: number }>(await send("/api/access/users", { method: "POST", cookie: owner, body: member }));
+    expect(JSON.stringify(created)).not.toContain("pbkdf2");
+    await send("/api/heartbeats", { method: "POST", cookie: owner, body: { name: "Backup", periodSeconds: 3600, graceSeconds: 60 } });
+    expect((await signIn("ada", "wrong")).status).toBe(401);
+    const { cookie } = await signIn("Ada", member.password);
+    expect(await json(await send("/api/auth/session", { cookie }))).toMatchObject({ user: { kind: "user", name: "Ada", role: "viewer" } });
+    expect((await send("/api/dashboard", { cookie })).status).toBe(200);
+    expect((await json<{ heartbeats: Array<{ token: null }> }>(await send("/api/heartbeats", { cookie }))).heartbeats[0].token).toBeNull();
+    for (const [method, path] of [["POST", "/api/sites"], ["DELETE", "/api/heartbeats/1"], ["GET", "/api/access/users"], ["GET", "/api/access/activity"], ["POST", "/api/export"], ["POST", "/api/import"]]) {
+      expect((await send(path, { method, cookie, body: method === "GET" ? undefined : {} })).status, `${method} ${path}`).toBe(403);
+    }
+    await send(`/api/access/users/${created.id}`, { method: "PUT", cookie: owner, body: { role: "admin" } });
+    await addSite(cookie!);
+    await send(`/api/access/users/${created.id}`, { method: "PUT", cookie: owner, body: { enabled: false } });
+    expect((await send("/api/dashboard", { cookie })).status).toBe(401);
+    expect((await signIn("ada", member.password)).status).toBe(401);
+    const { entries } = await json<{ entries: Array<{ actor: string; action: string; target: string | null }> }>(await send("/api/access/activity", { cookie: owner }));
+    expect(entries.map(({ actor, action, target }) => `${actor}: ${action} ${target ?? ""}`.trim())).toEqual([
+      "Owner: Changed team member Ada", "Ada: Added site Shop", "Owner: Changed team member Ada", "Ada: Signed in",
+      "Owner: Added heartbeat Backup", "Owner: Added team member Ada", "Owner: Signed in",
+    ]);
+  });
+
+  it("signs other devices out when a password changes", async () => {
+    const owner = await login();
+    await send("/api/access/users", { method: "POST", cookie: owner, body: member });
+    const first = (await signIn("ada", member.password)).cookie;
+    const second = (await signIn("ada", member.password)).cookie;
+    const change = (current: string) => send("/api/auth/password", { method: "POST", cookie: first, body: { current, password: "another long password" } });
+    expect((await change("wrong")).status).toBe(400);
+    const changed = await change(member.password);
+    expect(changed.status).toBe(200);
+    expect((await send("/api/dashboard", { cookie: second })).status).toBe(401);
+    expect((await send("/api/dashboard", { cookie: changed.headers.get("set-cookie")!.split(";")[0] })).status).toBe(200);
+  });
+
+  it("protects admins from locking themselves out", async () => {
+    const owner = await login();
+    const { id } = await json<{ id: number }>(await send("/api/access/users", { method: "POST", cookie: owner, body: { ...member, role: "admin" } }));
+    const { cookie } = await signIn("ada", member.password);
+    expect((await send(`/api/access/users/${id}`, { method: "DELETE", cookie })).status).toBe(400);
+    expect((await send(`/api/access/users/${id}`, { method: "PUT", cookie, body: { role: "viewer" } })).status).toBe(400);
+    expect((await send("/api/access/users", { method: "POST", cookie, body: member })).status).toBe(409);
+    expect((await send("/api/access/users", { method: "POST", cookie, body: { ...member, username: "owner" } })).status).toBe(400);
+  });
+
+  it("creates monitors with an API key that cannot manage people or itself", async () => {
+    const owner = await login();
+    const { key, id } = await json<{ key: string; id: number }>(await send("/api/access/keys", { method: "POST", cookie: owner, body: { name: "CI", role: "admin" } }));
+    expect(key).toMatch(/^bcn_[0-9a-f]{48}$/);
+    expect(JSON.stringify(await json(await send("/api/access/keys", { cookie: owner })))).not.toContain(key);
+    expect((await env.DB.prepare("SELECT key_hash FROM api_keys").first<string>("key_hash"))).not.toContain(key);
+    const headers = { authorization: `Bearer ${key}` };
+    expect((await send("/api/sites", { method: "POST", headers, body: { name: "Api", primaryUrl: "https://api.example", discoveryEnabled: false } })).status).toBe(201);
+    for (const path of ["/api/access/keys", "/api/access/users", "/api/access/activity"]) expect((await send(path, { headers })).status).toBe(403);
+    expect((await send("/api/export", { method: "POST", headers, body: {} })).status).toBe(403);
+    expect((await send("/api/sites", { headers: { authorization: `Bearer ${key.slice(0, -1)}x` } })).status).toBe(401);
+    await send(`/api/access/keys/${id}`, { method: "DELETE", cookie: owner });
+    expect((await send("/api/sites", { headers })).status).toBe(401);
+  });
+});
+
+describe("status page", () => {
+  it("shows chosen sites only, without addresses or failure details", async () => {
+    const cookie = await login();
+    expect((await send("/api/status")).status).toBe(404);
+    const shop = await addSite(cookie);
+    await addSite(cookie, "Secret");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 503 })));
+    const now = new Date().toISOString();
+    const incident = await env.DB.prepare(
+      "INSERT INTO site_incidents (site_id, opened_at, latest_failure_at, cause, opening_message) VALUES (?1, ?2, ?2, 'db password wrong', 'internal detail') RETURNING id",
+    ).bind(shop.site.id, now).first<number>("id");
+    await env.DB.prepare("UPDATE sites SET current_status = 'down' WHERE id = ?1").bind(shop.site.id).run();
+    const note = (body: string, isPublic: boolean) => send(`/api/incidents/${incident}/notes`, { method: "POST", cookie, body: { body, public: isPublic } });
+    expect((await note("We are on it", true)).status).toBe(201);
+    await note("Caused by Bob", false);
+    await send(`/api/incidents/${incident}/cause`, { method: "PUT", cookie, body: { rootCause: "Expired credential" } });
+    await send(`/api/incidents/${incident}/acknowledge`, { method: "POST", cookie, body: { acknowledged: true } });
+    await send("/api/settings/status-page", { method: "PUT", cookie, body: { enabled: true, title: "Acme status", siteIds: [shop.site.id] } });
+
+    const response = await send("/api/status");
+    const text = await response.text();
+    expect(JSON.parse(text)).toMatchObject({
+      title: "Acme status", overall: "outage", sites: [{ name: "Shop", status: "outage" }],
+      incidents: [{ site: "Shop", closedAt: null, updates: [{ body: "We are on it" }] }],
+    });
+    expect(text).not.toMatch(/Secret|https?:|password|internal|Bob|Expired|Owner/);
+
+    const detail = await json<{ incidents: Array<Record<string, unknown>> }>(await send(`/api/sites/${shop.site.id}`, { cookie }));
+    expect(detail.incidents[0]).toMatchObject({ acknowledged_by: "Owner", root_cause: "Expired credential", notes: [{ body: "We are on it" }, { body: "Caused by Bob" }] });
+
+    await send("/api/settings/status-page", { method: "PUT", cookie, body: { enabled: false } });
+    expect((await send("/api/status")).status).toBe(404);
+    expect((await note("", true)).status).toBe(400);
+    expect((await send("/api/incidents/99999/notes", { method: "POST", cookie, body: { body: "x" } })).status).toBe(404);
+  });
+
+  it("announces maintenance", async () => {
+    const cookie = await login();
+    const shop = await addSite(cookie);
+    await send("/api/settings/status-page", { method: "PUT", cookie, body: { enabled: true, siteIds: [shop.site.id] } });
+    const startLocal = new Date(Date.now() - 60_000).toISOString().slice(0, 16);
+    const created = await send("/api/maintenance", { method: "POST", cookie, body: { name: "Upgrade", siteIds: [shop.site.id], startLocal, timeZone: "UTC", durationMinutes: 60 } });
+    expect(created.status).toBe(201);
+    expect(await json(await send("/api/status"))).toMatchObject({ overall: "maintenance", maintenance: [{ name: "Upgrade", sites: ["Shop"], startsAt: null }] });
+    expect(await json(await send("/api/dashboard", { cookie }))).toMatchObject({ sites: [{ maintenance_until: expect.any(String) }] });
+    expect((await send("/api/maintenance", { method: "POST", cookie, body: { name: "Upgrade", siteIds: [], startLocal, timeZone: "UTC", durationMinutes: 60 } })).status).toBe(400);
+  });
+});
+
+describe("rules, evidence and site options", () => {
+  it("saves channel, email and workspace rules", async () => {
+    const cookie = await login();
+    const channel = await json<{ id: number }>(await send("/api/channels", { method: "POST", cookie, body: { kind: "webhook", name: "Ops", url: "https://hook.example/x" } }));
+    const quiet = { start: "22:00", end: "07:00", timeZone: "Europe/Berlin" };
+    expect((await send(`/api/channels/${channel.id}/rules`, { method: "PUT", cookie, body: { siteIds: [1], quiet } })).status).toBe(200);
+    expect((await send("/api/channels/email/rules", { method: "PUT", cookie, body: { jobs: false } })).status).toBe(200);
+    expect(await json(await send("/api/channels", { cookie }))).toMatchObject({ channels: [{ rules: { siteIds: [1], quiet } }], email: { rules: { jobs: false, siteIds: null } } });
+    expect((await send(`/api/channels/${channel.id}/rules`, { method: "PUT", cookie, body: { quiet: { ...quiet, start: "25:00" } } })).status).toBe(400);
+    expect((await send("/api/settings/alerts", { method: "PUT", cookie, body: { reminderMinutes: 1 } })).status).toBe(400);
+    expect((await send("/api/settings/alerts", { method: "PUT", cookie, body: { reminderMinutes: 60 } })).status).toBe(200);
+    expect(await json(await send("/api/settings/alerts", { cookie }))).toMatchObject({ reminderMinutes: 60, summary: { enabled: false } });
+  });
+
+  it("serves stored evidence only to signed-in users and only for the right site", async () => {
+    const cookie = await login();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response('{"error":"boom","token":"abc"}', { status: 500 })));
+    const { site } = await addSite(cookie);
+    const { id } = (await env.DB.prepare("SELECT id FROM http_check_results").first<{ id: number }>())!;
+    const evidence = await json<{ excerpt: string }>(await send(`/api/sites/${site.id}/results/${id}`, { cookie }));
+    expect(evidence.excerpt).toBe('{"error":"boom","token":"[REDACTED]"}');
+    expect((await send(`/api/sites/${site.id + 1}/results/${id}`, { cookie })).status).toBe(404);
+    expect((await send("/api/evidence/1")).status).toBe(401);
+    expect((await send("/api/evidence/1", { cookie })).status).toBe(404);
+  });
+
+  it("keeps site options that are left out and rejects unknown regions", async () => {
+    const cookie = await login();
+    const { site } = await addSite(cookie);
+    const base = { name: "Shop", primaryUrl: "https://shop.example/" };
+    const put = (body: object) => send(`/api/sites/${site.id}`, { method: "PUT", cookie, body: { ...base, ...body } });
+    expect((await put({ regions: ["weur", "weur"], slowFactor: 0, dnsAddresses: true })).status).toBe(200);
+    expect(await json(await put({}))).toMatchObject({ regionsJson: '["weur"]', slowFactor: 0, dnsAddresses: true });
+    expect((await put({ regions: ["moon"] })).status).toBe(400);
+    expect((await put({ slowFactor: 1 })).status).toBe(400);
+  });
+});
+
+describe("backup", () => {
+  const passphrase = "a passphrase for moving";
+  async function fill(cookie: string) {
+    const { site } = await addSite(cookie);
+    const sandboxed = { name: "Shop", primaryUrl: "https://shop.example/", sandboxHosts: ["sandbox.shop.example"], regions: ["weur"] };
+    await send(`/api/sites/${site.id}`, { method: "PUT", cookie, body: sandboxed });
+    await send(`/api/sites/${site.id}/checks`, { method: "POST", cookie, body: { name: "Orders", url: "https://shop.example/api", auth: { type: "bearer", token: "tok_secret" } } });
+    await send(`/api/sites/${site.id}/journeys`, { method: "POST", cookie, body: {
+      name: "Checkout", secrets: { card: "4242424242424242" },
+      steps: [{ type: "navigate", url: "https://sandbox.shop.example/" }, { type: "fill", locator: { strategy: "label", value: "Card" }, secretKey: "card" }],
+    } });
+    const channel = await json<{ id: number }>(await send("/api/channels", { method: "POST", cookie, body: { kind: "webhook", name: "Ops", url: "https://hook.example/very-secret" } }));
+    await send(`/api/channels/${channel.id}/rules`, { method: "PUT", cookie, body: { siteIds: [site.id] } });
+    await send("/api/heartbeats", { method: "POST", cookie, body: { name: "Nightly", periodSeconds: 3600, graceSeconds: 60 } });
+    await send("/api/maintenance", { method: "POST", cookie, body: { name: "Patch day", siteIds: [site.id], startLocal: "2026-06-01T02:00", timeZone: "UTC", durationMinutes: 60, repeat: "weekly" } });
+    await send("/api/settings/status-page", { method: "PUT", cookie, body: { enabled: true, title: "Acme", siteIds: [site.id] } });
+    return env.DB.prepare("SELECT token FROM heartbeats").first<string>("token");
+  }
+  const wipe = () => env.DB.batch(["sites", "alert_channels", "heartbeats", "maintenance_windows", "system_state"].map((table) => env.DB.prepare(`DELETE FROM ${table}`)));
+  const exportWith = async (cookie: string, body: object) => (await send("/api/export", { method: "POST", cookie, body })).text();
+  const importWith = (cookie: string, body: object, target = env) => send("/api/import", { method: "POST", cookie, body }, target);
+  type Report = { created: Record<string, number>; notes: string[] };
+
+  it("moves everything, credentials included, to a workspace with another key", async () => {
+    const cookie = await login();
+    const token = await fill(cookie);
+    const file = await exportWith(cookie, { passphrase });
+    expect(file).not.toMatch(/tok_secret|4242424242424242|very-secret/);
+    expect(file).not.toContain(token);
+    await wipe();
+    expect((await importWith(cookie, { backup: JSON.parse(file), passphrase: "wrong passphrase" })).status).toBe(400);
+    const target = { ...env, ENCRYPTION_KEY: "another-key-another-key-another-key" };
+    const report = await json<Report>(await importWith(cookie, { backup: JSON.parse(file), passphrase }, target));
+    expect(report.created).toEqual({ sites: 1, checks: 1, journeys: 1, heartbeats: 1, maintenance: 1, channels: 1 });
+    expect(report.notes).toEqual(["The status page was imported but is not published. Turn it on when you are ready"]);
+    expect(await env.DB.prepare("SELECT token FROM heartbeats").first("token")).toBe(token);
+    const site = (await env.DB.prepare("SELECT id, regions_json, status_visible FROM sites").first<{ id: number }>())!;
+    expect(site).toMatchObject({ regions_json: '["weur"]', status_visible: 1 });
+    expect(await env.DB.prepare("SELECT json_extract(rules_json, '$.siteIds[0]') AS id FROM alert_channels").first("id")).toBe(site.id);
+    const sealed = await env.DB.prepare("SELECT envelope_json FROM http_check_secrets").first<string>("envelope_json");
+    expect(await decryptSecretJson(JSON.parse(sealed!), await importEncryptionKey(target.ENCRYPTION_KEY))).toMatchObject({ auth: { token: "tok_secret" } });
+    // A second import changes nothing that is already here.
+    const again = await json<Report>(await importWith(cookie, { backup: JSON.parse(file), passphrase }, target));
+    expect(again.created).toMatchObject({ sites: 0, checks: 0, heartbeats: 0 });
+  });
+
+  it("pauses what needs credentials when they were not exported", async () => {
+    const cookie = await login();
+    await fill(cookie);
+    const file = await exportWith(cookie, {});
+    await wipe();
+    const report = await json<Report>(await importWith(cookie, { backup: JSON.parse(file) }));
+    expect(report.created).toMatchObject({ checks: 1, journeys: 1, channels: 0 });
+    expect(report.notes.join(" ")).toMatch(/"Orders" is paused.*"Checkout" is paused.*"Nightly" has a new address.*"Ops" was not imported/);
+    expect(await env.DB.prepare("SELECT enabled FROM http_checks WHERE name = 'Orders'").first("enabled")).toBe(0);
+  });
+
+  it("refuses foreign files and validates every item", async () => {
+    const cookie = await login();
+    expect((await importWith(cookie, { backup: { hello: 1 } })).status).toBe(400);
+    const report = await json<Report>(await importWith(cookie, { backup: {
+      format: "beacon-backup", version: 1, sites: [{ name: "Bad", primaryUrl: "http://169.254.169.254/" }, { name: "Good", primaryUrl: "https://good.example" }],
+    } }));
+    expect(report.created.sites).toBe(1);
+    expect(report.notes).toEqual(['"Bad" was not imported: Target URL must resolve to a public host']);
+    expect((await send("/api/export", { method: "POST", cookie, body: { passphrase: "short" } })).status).toBe(400);
   });
 });

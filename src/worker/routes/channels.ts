@@ -2,17 +2,19 @@ import { Hono } from "hono";
 import { channelWarningKind, type D1Repository } from "../db/repository";
 import { validateChannelInput, type ChannelTarget } from "../domain/alert-channels";
 import { encryptionConfigured } from "../domain/config";
+import { alertRulesSchema, parseInput, parseRules } from "../domain/settings";
 import { encryptSecretJson, importEncryptionKey } from "../domain/crypto";
 import { sendToChannel, testEvent } from "../services/alert-delivery";
 import type { Env } from "../types";
+import { SettingsStore } from "../db/settings-store";
 import { parseId, readEnabled } from "./params";
 
 type RouteContext = { Bindings: Env; Variables: { repository: D1Repository } };
 type StoredChannel = NonNullable<Awaited<ReturnType<D1Repository["getAlertChannel"]>>>;
 
 /** The stored address is never sent back to the browser, not even encrypted. */
-function publicChannel({ id, kind, name, host, enabled, lastDeliveredAt, lastError }: StoredChannel) {
-  return { id, kind, name, host, enabled, lastDeliveredAt, lastError };
+function publicChannel({ id, kind, name, host, enabled, lastDeliveredAt, lastError, rulesJson }: StoredChannel) {
+  return { id, kind, name, host, enabled, lastDeliveredAt, lastError, rules: parseRules(rulesJson) };
 }
 
 async function sealTarget(env: Env, target: ChannelTarget) {
@@ -28,7 +30,10 @@ export function createChannelsRoutes() {
   const invalid = (error: unknown) => ({ error: error instanceof Error ? error.message : "Invalid alert channel" });
 
   routes.get("/", async (context) =>
-    context.json({ channels: (await context.var.repository.listAlertChannels()).map(publicChannel) }),
+    context.json({
+      channels: (await context.var.repository.listAlertChannels()).map(publicChannel),
+      email: { rules: await new SettingsStore(context.env.DB).emailRules() },
+    }),
   );
 
   routes.post("/", async (context) => {
@@ -66,6 +71,21 @@ export function createChannelsRoutes() {
   routes.patch("/:id/enabled", async (context) => {
     const channel = await context.var.repository.updateAlertChannel(parseId(context.req.param("id")), {
       enabled: await readEnabled(context.req),
+    });
+    return channel ? context.json(publicChannel(channel)) : context.json({ error: "Alert channel not found" }, 404);
+  });
+
+  // Registered before "/:id" so the word is never read as an id.
+  routes.put("/email/rules", async (context) => {
+    const rules = parseInput(alertRulesSchema, await context.req.json());
+    await new SettingsStore(context.env.DB).saveEmailRules(rules);
+    return context.json({ rules });
+  });
+
+  routes.put("/:id/rules", async (context) => {
+    const rules = parseInput(alertRulesSchema, await context.req.json());
+    const channel = await context.var.repository.updateAlertChannel(parseId(context.req.param("id")), {
+      rulesJson: JSON.stringify(rules),
     });
     return channel ? context.json(publicChannel(channel)) : context.json({ error: "Alert channel not found" }, 404);
   });

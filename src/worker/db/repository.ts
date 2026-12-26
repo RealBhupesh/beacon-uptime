@@ -1,8 +1,10 @@
 import { and, asc, desc, eq, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
-import { alertSubject, alertText, type AlertEvent } from "../domain/alert-channels";
+import { alertStatements, compactTime } from "./alert-queue";
 import { LimitError } from "../domain/errors";
+import { maintenanceEnd } from "../domain/maintenance";
 import type { HeartbeatTransition } from "../domain/heartbeats";
+import { MaintenanceStore } from "./maintenance-store";
 import {
   alertChannels,
   checkDailyStats,
@@ -15,6 +17,7 @@ import {
   incidentChecks,
   incidentJourneys,
   incidentEvents,
+  journeyEvidence,
   journeyResults,
   journeySecrets,
   journeySteps,
@@ -22,6 +25,7 @@ import {
   leases,
   notifications,
   operationalWarnings,
+  siteDomains,
   siteIncidents,
   sites,
   systemState,
@@ -33,6 +37,7 @@ export const MAX_ALERT_CHANNELS = 5;
 export const MAX_HEARTBEATS = 20;
 const RECENT_RESULTS = 500;
 const DUE_PER_DESTINATION = 10;
+const EVIDENCE_PER_JOURNEY = 5;
 const WARNING_TTL_MS = 24 * 60 * 60_000;
 
 /** Each channel has its own delivery warning, so one recovering does not hide another. */
@@ -152,7 +157,7 @@ export class D1Repository {
   async getSiteDetail(id: number) {
     const site = await this.db.select().from(sites).where(eq(sites.id, id)).get();
     if (!site) return null;
-    const [checkRows, secretRows, candidateRows, journeyRows, incidentRows, incidentJourneyRows, warningRows] = await Promise.all([
+    const [checkRows, secretRows, candidateRows, journeyRows, incidentRows, incidentJourneyRows, warningRows, eventRows, noteRows, domain, windows] = await Promise.all([
       this.db.select().from(httpChecks).where(eq(httpChecks.siteId, id)).orderBy(asc(httpChecks.id)),
       this.db
         .select({ checkId: httpCheckSecrets.checkId })
@@ -207,6 +212,25 @@ export class D1Repository {
           ),
         )
         .orderBy(desc(operationalWarnings.occurredAt)),
+      this.binding
+        .prepare(
+          `SELECT e.incident_id, e.kind, e.occurred_at, e.message, c.name
+           FROM incident_events e JOIN site_incidents i ON i.id = e.incident_id
+           LEFT JOIN http_checks c ON c.id = e.check_id
+           WHERE i.site_id = ?1 ORDER BY e.id DESC LIMIT 1000`,
+        )
+        .bind(id)
+        .all(),
+      this.binding
+        .prepare(
+          `SELECT n.id, n.incident_id, n.author, n.body, n.public, n.created_at
+           FROM incident_notes n JOIN site_incidents i ON i.id = n.incident_id
+           WHERE i.site_id = ?1 ORDER BY n.id`,
+        )
+        .bind(id)
+        .all(),
+      this.db.select().from(siteDomains).where(eq(siteDomains.siteId, id)).get(),
+      new MaintenanceStore(this.binding).list(),
     ]);
     // One bounded index range per check keeps this cheap no matter how much history is retained.
     const perCheck = Math.max(50, Math.ceil(RECENT_RESULTS / Math.max(1, checkRows.length)));
@@ -221,7 +245,7 @@ export class D1Repository {
       ...checkRows.map((check) =>
         this.binding
           .prepare(
-            `SELECT id, check_id, checked_at, manual, state, reason, message, status_code, latency_ms
+            `SELECT id, check_id, checked_at, manual, maintenance, state, reason, message, status_code, latency_ms
              FROM http_check_results WHERE check_id = ?1 ORDER BY checked_at DESC LIMIT ?2`,
           )
           .bind(check.id, perCheck),
@@ -249,11 +273,37 @@ export class D1Repository {
         affected_journeys: incidentJourneyRows.results.filter(
           (journey) => journey.incident_id === incident.id,
         ),
+        events: eventRows.results.filter((event) => event.incident_id === incident.id).reverse(),
+        notes: noteRows.results.filter((note) => note.incident_id === incident.id),
       })),
       warnings: warningRows,
+      domain: domain ?? null,
+      maintenanceUntil: maintenanceEnd(windows, id, new Date())?.toISOString() ?? null,
       daily: dailyRows.results,
       results,
     };
+  }
+
+  /** The stored proof of one failed or manual run, already stripped of credentials. */
+  async getCheckResult(siteId: number, resultId: number) {
+    return this.db
+      .select({
+        id: httpCheckResults.id,
+        checkName: httpChecks.name,
+        url: httpChecks.url,
+        method: httpChecks.method,
+        checkedAt: httpCheckResults.checkedAt,
+        state: httpCheckResults.state,
+        message: httpCheckResults.message,
+        statusCode: httpCheckResults.statusCode,
+        latencyMs: httpCheckResults.latencyMs,
+        assertionsJson: httpCheckResults.assertionsJson,
+        excerpt: httpCheckResults.excerpt,
+      })
+      .from(httpCheckResults)
+      .innerJoin(httpChecks, eq(httpChecks.id, httpCheckResults.checkId))
+      .where(and(eq(httpCheckResults.id, resultId), eq(httpChecks.siteId, siteId)))
+      .get();
   }
 
   async createSite(input: {
@@ -262,6 +312,10 @@ export class D1Repository {
     certificateWarningDays?: number;
     sandboxHosts?: string[];
     discoveryEnabled?: boolean;
+    slowFactor?: number;
+    domainMonitoring?: boolean;
+    dnsAddresses?: boolean;
+    regions?: string[];
   }) {
     const now = new Date().toISOString();
     const existing = await this.db.select({ count: sql<number>`count(*)` }).from(sites).get();
@@ -274,6 +328,10 @@ export class D1Repository {
         certificateWarningDays: input.certificateWarningDays ?? 14,
         sandboxHostsJson: JSON.stringify(input.sandboxHosts ?? []),
         discoveryEnabled: input.discoveryEnabled ?? true,
+        slowFactor: input.slowFactor,
+        domainMonitoring: input.domainMonitoring,
+        dnsAddresses: input.dnsAddresses,
+        regionsJson: input.regions && JSON.stringify(input.regions),
         createdAt: now,
         updatedAt: now,
       })
@@ -303,7 +361,9 @@ export class D1Repository {
         lastCertificateCheckAt: null,
         lastCertificateAlertAt: null,
         certificateError: null,
+        slowSince: null,
       };
+      await this.db.delete(siteDomains).where(eq(siteDomains.siteId, id));
     }
     if (input.primaryUrl !== undefined || input.name !== undefined) {
       await this.db
@@ -327,7 +387,7 @@ export class D1Repository {
     return this.db
       .select({
         check: httpChecks,
-        site: { id: sites.id, name: sites.name, primaryUrl: sites.primaryUrl },
+        site: { id: sites.id, name: sites.name, primaryUrl: sites.primaryUrl, regionsJson: sites.regionsJson },
         secretEnvelope: httpCheckSecrets.envelopeJson,
       })
       .from(httpChecks)
@@ -352,6 +412,10 @@ export class D1Repository {
     return this.dueChecks().where(
       and(inArray(httpChecks.id, ids), eq(httpChecks.enabled, true), eq(sites.enabled, true)),
     );
+  }
+
+  async getPrimaryCheck(siteId: number) {
+    return this.dueChecks().where(and(eq(httpChecks.siteId, siteId), eq(httpChecks.kind, "primary")));
   }
 
   async countEnabledHttpChecks(): Promise<number> {
@@ -437,9 +501,7 @@ export class D1Repository {
       .returning({ id: httpCheckResults.id });
     if (inserted.length === 0) return false;
     if (!input.manual) {
-      const up = input.state === "healthy" || input.state === "degraded" ? 1 : 0;
-      await this.db.batch([
-        this.db
+      const updateCheck = this.db
           .update(httpChecks)
           .set({
             currentStatus: input.state,
@@ -453,7 +515,17 @@ export class D1Repository {
               // A slow run must not overwrite the outcome of a newer one.
               or(isNull(httpChecks.lastCheckedAt), lte(httpChecks.lastCheckedAt, input.checkedAt)),
             ),
-          ),
+          );
+      if (input.maintenance) {
+        // Planned work is not downtime, so it never reaches the uptime figures.
+        await updateCheck;
+        return true;
+      }
+      const up = input.state === "healthy" || input.state === "degraded" ? 1 : 0;
+      // Only successful responses describe how fast a site is; a timeout would drown them out.
+      const latency = up ? input.latencyMs : 0;
+      await this.db.batch([
+        updateCheck,
         this.db
           .insert(checkDailyStats)
           .values({
@@ -461,14 +533,14 @@ export class D1Repository {
             day: input.checkedAt.slice(0, 10),
             total: 1,
             up,
-            latencyTotalMs: input.latencyMs,
+            latencyTotalMs: latency,
           })
           .onConflictDoUpdate({
             target: [checkDailyStats.checkId, checkDailyStats.day],
             set: {
               total: sql`${checkDailyStats.total} + 1`,
               up: sql`${checkDailyStats.up} + ${up}`,
-              latencyTotalMs: sql`${checkDailyStats.latencyTotalMs} + ${input.latencyMs}`,
+              latencyTotalMs: sql`${checkDailyStats.latencyTotalMs} + ${latency}`,
             },
           }),
       ]);
@@ -837,6 +909,11 @@ export class D1Repository {
             .where(eq(journeySecrets.journeyId, journey.id))
             .get(),
         ),
+        evidence: await this.db
+          .select({ id: journeyEvidence.id, createdAt: journeyEvidence.createdAt })
+          .from(journeyEvidence)
+          .where(eq(journeyEvidence.journeyId, journey.id))
+          .orderBy(desc(journeyEvidence.id)),
       })),
     );
   }
@@ -960,7 +1037,7 @@ export class D1Repository {
   }) {
     const idempotencyKey = `site_${input.siteId}_certificate_${input.occurredAt.slice(0, 13)}`;
     await this.binding.batch(
-      this.alertStatements({
+      alertStatements(this.binding, {
         siteId: input.siteId,
         incidentId: null,
         idempotencyKey,
@@ -1001,6 +1078,27 @@ export class D1Repository {
     return true;
   }
 
+  /** Only the latest few screenshots per journey are kept, because they dwarf everything else stored. */
+  async saveJourneyEvidence(input: { journeyId: number; runKey: string; imageBase64: string; createdAt: string }): Promise<number> {
+    const rows = await this.db
+      .insert(journeyEvidence)
+      .values(input)
+      .onConflictDoUpdate({ target: journeyEvidence.runKey, set: { imageBase64: input.imageBase64 } })
+      .returning({ id: journeyEvidence.id });
+    await this.binding
+      .prepare(
+        `DELETE FROM journey_evidence WHERE journey_id = ?1 AND id NOT IN (
+           SELECT id FROM journey_evidence WHERE journey_id = ?1 ORDER BY id DESC LIMIT ?2)`,
+      )
+      .bind(input.journeyId, EVIDENCE_PER_JOURNEY)
+      .run();
+    return rows[0].id;
+  }
+
+  async getJourneyEvidence(id: number): Promise<string | null> {
+    return this.binding.prepare("SELECT image_base64 FROM journey_evidence WHERE id = ?1").bind(id).first<string>("image_base64");
+  }
+
   async createNotification(input: typeof notifications.$inferInsert) {
     const rows = await this.db
       .insert(notifications)
@@ -1019,12 +1117,12 @@ export class D1Repository {
     siteUrl: string;
     message: string;
   }): Promise<void> {
-    const idempotencyKey = `site_${input.siteId}_incident_${input.incidentId}_${input.kind}_${input.occurredAt.replace(/[^0-9A-Za-z]/g, "")}`.slice(
+    const idempotencyKey = `site_${input.siteId}_incident_${input.incidentId}_${input.kind}_${compactTime(input.occurredAt)}`.slice(
       0,
       256,
     );
     await this.binding.batch(
-      this.alertStatements({
+      alertStatements(this.binding, {
         siteId: input.siteId,
         incidentId: input.incidentId,
         idempotencyKey,
@@ -1037,35 +1135,6 @@ export class D1Repository {
         },
       }),
     );
-  }
-
-  /**
-   * Queues one delivery for email and one per enabled channel. The optional guard is an SQL condition
-   * using parameters from ?7 on, so an alert can be tied to a state change in the same transaction.
-   */
-  private alertStatements(
-    alert: { siteId: number | null; incidentId: number | null; idempotencyKey: string; event: AlertEvent },
-    guard = "1",
-    guardValues: unknown[] = [],
-  ): D1PreparedStatement[] {
-    const { event } = alert;
-    const values = [
-      alert.siteId,
-      alert.incidentId,
-      event.kind,
-      alert.idempotencyKey,
-      JSON.stringify({ subject: alertSubject(event), text: alertText(event), event }),
-      event.occurredAt,
-      ...guardValues,
-    ];
-    const insert = `INSERT INTO notifications
-      (site_id, incident_id, channel_id, kind, idempotency_key, status, payload_json, attempts, created_at)`;
-    return [
-      `${insert} SELECT ?1, ?2, NULL, ?3, ?4, 'pending', ?5, 0, ?6
-       WHERE ${guard} ON CONFLICT (idempotency_key) DO NOTHING`,
-      `${insert} SELECT ?1, ?2, c.id, ?3, ?4 || '_channel_' || c.id, 'pending', ?5, 0, ?6
-       FROM alert_channels c WHERE c.enabled = 1 AND ${guard} ON CONFLICT (idempotency_key) DO NOTHING`,
-    ].map((statement) => this.binding.prepare(statement).bind(...values));
   }
 
   /** Capped per destination, so a backlog for one never keeps the others waiting. */
@@ -1084,6 +1153,22 @@ export class D1Repository {
           ) WHERE position <= ${perDestination})`,
       )
       .orderBy(asc(notifications.id));
+  }
+
+  /**
+   * During quiet hours an outage can start and end. Only its final word is worth delivering
+   * afterwards, so announcements that were overtaken by a recovery, and all reminders, are dropped.
+   */
+  async dropOvertakenNotifications(channelId: number | null): Promise<void> {
+    await this.binding
+      .prepare(
+        `UPDATE notifications SET status = 'failed', next_attempt_at = NULL, last_error = 'Overtaken during quiet hours'
+         WHERE channel_id IS ?1 AND status IN ('pending', 'retry') AND (kind = 'reminder' OR (kind = 'down' AND EXISTS (
+           SELECT 1 FROM notifications r WHERE r.incident_id = notifications.incident_id AND r.kind = 'recovery'
+             AND r.channel_id IS notifications.channel_id)))`,
+      )
+      .bind(channelId)
+      .run();
   }
 
   async updateNotification(id: number, input: Partial<typeof notifications.$inferInsert>) {
@@ -1214,11 +1299,12 @@ export class D1Repository {
       const { kind, message, occurredAt } = change.event;
       const alertKind = kind === "recovered" ? "recovery" : "down";
       statements.push(
-        ...this.alertStatements(
+        ...alertStatements(
+          this.binding,
           {
             siteId: null,
             incidentId: null,
-            idempotencyKey: `heartbeat_${row.id}_${kind}_${occurredAt.replace(/[^0-9A-Za-z]/g, "")}`,
+            idempotencyKey: `heartbeat_${row.id}_${kind}_${compactTime(occurredAt)}`,
             event: { kind: alertKind, name: row.name, url: null, message, occurredAt },
           },
           unchanged(7),
@@ -1308,6 +1394,10 @@ export class D1Repository {
          SELECT id FROM operational_warnings WHERE occurred_at < ?1 LIMIT ?2)`,
       `DELETE FROM check_daily_stats WHERE (check_id, day) IN (
          SELECT check_id, day FROM check_daily_stats WHERE day < substr(?1, 1, 10) LIMIT ?2)`,
+      `DELETE FROM journey_evidence WHERE id IN (SELECT id FROM journey_evidence WHERE created_at < ?1 LIMIT ?2)`,
+      // The activity log is kept for 90 days.
+      `DELETE FROM audit_log WHERE id IN (
+         SELECT id FROM audit_log WHERE occurred_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?1, '-60 days') LIMIT ?2)`,
       `DELETE FROM login_attempts WHERE client IN (
          SELECT client FROM login_attempts WHERE window_started_at < ?1 LIMIT ?2)`,
       `DELETE FROM leases WHERE key IN (SELECT key FROM leases WHERE expires_at < ?1 LIMIT ?2)`,

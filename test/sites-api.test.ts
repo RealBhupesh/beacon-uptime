@@ -25,6 +25,7 @@ function repository(): SitesRouteRepository {
     deleteSite: vi.fn(),
     updateHttpCheck: vi.fn().mockResolvedValue({ id: 9, enabled: false }),
     deleteHttpCheck: vi.fn(),
+    getCheckResult: vi.fn(),
     listDiscoveryCandidates: vi.fn().mockResolvedValue([]),
   };
 }

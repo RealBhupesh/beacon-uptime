@@ -254,3 +254,27 @@ export function redactSensitive<T>(value: T, secrets: string[] = []): T {
   return visit(value) as T;
 }
 
+const SENSITIVE_PAIR =
+  /(["']?[\w-]*(?:authorization|password|passwd|token|secret|api[-_]?key|cookie)[\w-]*["']?\s*[:=]\s*)("[^"]*"?|'[^']*'?|[^\s,;&<>}]+)/gi;
+
+/**
+ * The start of a response, for diagnosing a failure. Secrets are removed before it is cut, because a
+ * credential split by the cut would no longer be recognised.
+ */
+export function responseExcerpt(body: string, secrets: string[] = [], limit = 1000): string {
+  let text: string;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    text = typeof parsed === "object" && parsed !== null ? JSON.stringify(redactSensitive(parsed, secrets)) : body;
+  } catch {
+    text = body;
+  }
+  return redactString(text, secrets)
+    // The pattern only needs to see what is kept, and would be slow on a megabyte of text.
+    .slice(0, limit + 200)
+    .replace(SENSITIVE_PAIR, (_match, name: string, value: string) => {
+      const quote = /^["']/.exec(value)?.[0] ?? "";
+      return `${name}${quote}[REDACTED]${quote}`;
+    })
+    .slice(0, limit);
+}

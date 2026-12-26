@@ -5,14 +5,24 @@ export type AlertChannelKind = "slack" | "discord" | "webhook";
 
 /** What happened, independent of how a destination formats it. */
 export interface AlertEvent {
-  kind: "down" | "recovery" | "certificate" | "test";
+  kind: "down" | "recovery" | "certificate" | "reminder" | "slow" | "domain" | "dns" | "summary" | "test";
   name: string;
   url: string | null;
   message: string;
   occurredAt: string;
 }
 
-const LABELS = { down: "DOWN", recovery: "RECOVERED", certificate: "TLS EXPIRY", test: "TEST" };
+const LABELS: Record<AlertEvent["kind"], string> = {
+  down: "DOWN",
+  recovery: "RECOVERED",
+  certificate: "TLS EXPIRY",
+  reminder: "STILL DOWN",
+  slow: "SLOW",
+  domain: "DOMAIN EXPIRY",
+  dns: "DNS CHANGED",
+  summary: "WEEKLY SUMMARY",
+  test: "TEST",
+};
 
 export function alertSubject(event: AlertEvent): string {
   return `${LABELS[event.kind]}: ${event.name}`;

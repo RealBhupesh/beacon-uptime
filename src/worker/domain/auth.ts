@@ -65,21 +65,39 @@ async function sign(payload: string, secret: string): Promise<string> {
   return toBase64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(payload))));
 }
 
-export async function createSessionToken(secret: string, now = new Date(), ttlSeconds = 60 * 60 * 24 * 7): Promise<string> {
-  const payload = toBase64Url(encoder.encode(JSON.stringify({ exp: Math.floor(now.getTime() / 1000) + ttlSeconds })));
+export interface SessionClaims {
+  exp: number;
+  /** Absent for the owner, who signs in with the configured admin password. */
+  uid?: number;
+  /** Matches the user's session version; raising that signs the user out everywhere. */
+  ver?: number;
+}
+
+export async function createSessionToken(
+  secret: string,
+  now = new Date(),
+  ttlSeconds = 60 * 60 * 24 * 7,
+  user: { uid?: number; ver?: number } = {},
+): Promise<string> {
+  const claims: SessionClaims = { exp: Math.floor(now.getTime() / 1000) + ttlSeconds, ...user };
+  const payload = toBase64Url(encoder.encode(JSON.stringify(claims)));
   return `${payload}.${await sign(payload, secret)}`;
 }
 
-export async function verifySessionToken(token: string, secret: string, now = new Date()): Promise<boolean> {
+export async function readSessionToken(token: string, secret: string, now = new Date()): Promise<SessionClaims | null> {
   const [payload, signature] = token.split(".");
-  if (!payload || !signature) return false;
+  if (!payload || !signature) return null;
   const expected = await sign(payload, secret);
-  if (!constantTimeEqual(encoder.encode(signature), encoder.encode(expected))) return false;
+  if (!constantTimeEqual(encoder.encode(signature), encoder.encode(expected))) return null;
 
   try {
-    const decoded = JSON.parse(new TextDecoder().decode(fromBase64Url(payload))) as { exp: number };
-    return Number.isFinite(decoded.exp) && decoded.exp > Math.floor(now.getTime() / 1000);
+    const decoded = JSON.parse(new TextDecoder().decode(fromBase64Url(payload))) as SessionClaims;
+    return Number.isFinite(decoded.exp) && decoded.exp > Math.floor(now.getTime() / 1000) ? decoded : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export async function verifySessionToken(token: string, secret: string, now = new Date()): Promise<boolean> {
+  return (await readSessionToken(token, secret, now)) !== null;
 }

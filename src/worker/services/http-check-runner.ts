@@ -1,11 +1,13 @@
 import {
   evaluateApiResponse,
   redactSensitive,
+  responseExcerpt,
   type ApiAssertion,
   type ApiAuth,
   type HttpMethod,
 } from "../domain/api-checks";
 import { discardBody, mapPool, readLimitedBody } from "../domain/http";
+import { REGIONS, type Region } from "../domain/regions";
 import { assertAllowedRedirect, normalizePublicUrl, sameOrigin } from "../domain/targets";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -26,6 +28,8 @@ export interface ExecutableHttpCheck {
   body: string | null;
   bodyType: "json" | "text" | "form" | null;
   assertions: ApiAssertion[];
+  /** Where a failure has to be reproduced before it counts as an outage. */
+  regions?: Region[];
 }
 
 export interface HttpCheckResult {
@@ -40,6 +44,7 @@ export interface HttpCheckResult {
   latencyMs: number;
   assertionsJson: string;
   excerpt: string | null;
+  maintenance?: boolean;
 }
 
 interface Repository {
@@ -49,6 +54,8 @@ interface Repository {
 interface Runtime {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
   now?: () => number;
+  /** Repeats a check from another part of the world. */
+  confirmFrom?: (check: ExecutableHttpCheck, region: Region) => Promise<Pick<HttpCheckResult, "state" | "message">>;
 }
 
 function authorization(auth: ApiAuth): string | null {
@@ -170,7 +177,7 @@ export class HttpCheckRunner {
         latencyMs,
         // A healthy row is written every minute per check; only keep evidence worth reading.
         assertionsJson: healthy && !base.manual ? "[]" : JSON.stringify(redacted.assertions),
-        excerpt: healthy && !base.manual ? null : redacted.excerpt,
+        excerpt: healthy && !base.manual ? null : responseExcerpt(body, secrets),
       };
     } catch (error) {
       const timedOut = controller.signal.aborted;
@@ -191,6 +198,37 @@ export class HttpCheckRunner {
     }
   }
 
+  /** A single attempt that leaves no trace. */
+  async probe(check: ExecutableHttpCheck): Promise<HttpCheckResult> {
+    return this.attempt(check, { checkedAt: new Date(this.now()), runKey: "probe" });
+  }
+
+  /**
+   * One region reaching the site is enough to rule out an outage. Regions that cannot be asked are
+   * ignored: losing them must never hide a real one.
+   */
+  private async confirmElsewhere(check: ExecutableHttpCheck, failure: HttpCheckResult): Promise<HttpCheckResult> {
+    const { confirmFrom } = this.runtime;
+    if (!confirmFrom || !check.regions?.length) return failure;
+    const outcomes = await Promise.all(
+      check.regions.map(async (region) => {
+        try {
+          return { region, ...(await confirmFrom(check, region)) };
+        } catch (error) {
+          console.error("Regional confirmation failed", { region, error: String(error) });
+          return null;
+        }
+      }),
+    );
+    const answered = outcomes.filter((outcome) => outcome !== null);
+    const reached = answered.filter((outcome) => outcome.state !== "down").map((outcome) => REGIONS[outcome.region]);
+    if (reached.length > 0) {
+      return { ...failure, state: "degraded", reason: "regional", message: `Reachable from ${reached.join(" and ")}, but not from the main location: ${failure.message}` };
+    }
+    if (answered.length === 0) return failure;
+    return { ...failure, message: `${failure.message} (also from ${answered.map((outcome) => REGIONS[outcome.region]).join(" and ")})` };
+  }
+
   async runOne(
     check: ExecutableHttpCheck,
     options: { checkedAt: Date; runKey: string; manual?: boolean },
@@ -201,6 +239,7 @@ export class HttpCheckRunner {
     if (result.state === "down" && !options.manual && SAFE_METHODS.includes(check.method)) {
       await new Promise((resolve) => setTimeout(resolve, this.confirmationDelayMs));
       result = await this.attempt(check, options);
+      if (result.state === "down") result = await this.confirmElsewhere(check, result);
     }
     await this.repository.recordHttpCheckResult(result);
     return result;
