@@ -429,7 +429,7 @@ export class D1Repository {
 
   async createHttpCheck(input: typeof httpChecks.$inferInsert) {
     if (input.enabled !== false && (await this.countEnabledHttpChecks()) >= MAX_ENABLED_CHECKS) {
-      throw new LimitError("Enabled HTTP check limit reached");
+      throw new LimitError("Enabled check limit reached");
     }
     const now = new Date().toISOString();
     const rows = await this.db
@@ -443,7 +443,7 @@ export class D1Repository {
     if (input.enabled === true) {
       const current = await this.getHttpCheck(id);
       if (current && !current.enabled && (await this.countEnabledHttpChecks()) >= MAX_ENABLED_CHECKS) {
-        throw new LimitError("Enabled HTTP check limit reached");
+        throw new LimitError("Enabled check limit reached");
       }
     }
     const rows = await this.db

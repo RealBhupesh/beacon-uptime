@@ -2,6 +2,7 @@ import { parseRegions } from "../domain/regions";
 import type { SiteCheckState } from "../domain/site-incidents";
 import { HttpCheckRunner, type ExecutableHttpCheck, type HttpCheckResult } from "./http-check-runner";
 import { hydrateScheduledCheck, type StoredHttpCheck } from "./scheduled-checks";
+import type { PortConnect } from "./port-probe";
 import type { ConfirmFrom } from "./region-probe";
 import { SiteIncidentService, type SiteIncidentRepository } from "./site-incident-service";
 
@@ -35,6 +36,7 @@ export async function executeDueChecks(
     /** Sites whose failures are expected right now. */
     maintenance?: ReadonlySet<number>;
     confirmFrom?: ConfirmFrom;
+    connect?: PortConnect;
   },
 ): Promise<HttpCheckResult[]> {
   let results: HttpCheckResult[] = [];
@@ -73,7 +75,7 @@ export async function executeDueChecks(
           }
         },
       },
-      { fetch: options.fetch, confirmFrom: options.confirmFrom },
+      { fetch: options.fetch, confirmFrom: options.confirmFrom, connect: options.connect },
       { confirmationDelayMs: options.confirmationDelayMs },
     );
     results = await runner.runMany(ready.map((entry) => entry.check), checkedAt);

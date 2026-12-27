@@ -7,21 +7,23 @@ import {
   type HttpMethod,
 } from "../domain/api-checks";
 import { discardBody, mapPool, readLimitedBody } from "../domain/http";
+import { expectedGreeting, parsePortUrl, PORT_METHOD } from "../domain/port-checks";
 import { REGIONS, type Region } from "../domain/regions";
 import { assertAllowedRedirect, normalizePublicUrl, sameOrigin } from "../domain/targets";
+import { probePort, type PortConnect } from "./port-probe";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const CONCURRENCY = 5;
 const MAX_REDIRECTS = 5;
 const CONFIRMATION_DELAY_MS = 2_000;
-const SAFE_METHODS = ["GET", "HEAD", "OPTIONS"];
+const SAFE_METHODS = ["GET", "HEAD", "OPTIONS", PORT_METHOD];
 
 export interface ExecutableHttpCheck {
   id: number;
   siteId: number;
   name: string;
   url: string;
-  method: HttpMethod;
+  method: HttpMethod | typeof PORT_METHOD;
   headers: Array<{ name: string; value: string }>;
   secretHeaders: Array<{ name: string; value: string }>;
   auth: ApiAuth;
@@ -54,6 +56,8 @@ interface Repository {
 interface Runtime {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
   now?: () => number;
+  /** Opens the connection of a port check. */
+  connect?: PortConnect;
   /** Repeats a check from another part of the world. */
   confirmFrom?: (check: ExecutableHttpCheck, region: Region) => Promise<Pick<HttpCheckResult, "state" | "message">>;
 }
@@ -144,10 +148,39 @@ export class HttpCheckRunner {
     throw new Error(`Stopped after ${MAX_REDIRECTS} redirects`);
   }
 
+  private async attemptPort(
+    check: ExecutableHttpCheck,
+    options: { checkedAt: Date; runKey: string; manual?: boolean },
+  ): Promise<HttpCheckResult> {
+    const started = this.now();
+    const manual = options.manual ?? false;
+    const expected = expectedGreeting(check.assertions);
+    const { state, reason, message, greeting } = await probePort(parsePortUrl(check.url), expected, {
+      timeoutMs: this.timeoutMs,
+      connect: this.runtime.connect,
+    });
+    const keep = greeting !== null && (manual || state !== "healthy");
+    return {
+      checkId: check.id,
+      checkedAt: options.checkedAt.toISOString(),
+      runKey: options.runKey,
+      manual,
+      state,
+      reason,
+      message,
+      statusCode: null,
+      latencyMs: Math.max(0, this.now() - started),
+      assertionsJson: keep ? JSON.stringify([{ type: "text", critical: true, passed: state === "healthy", message: `Greeting contains "${expected}"` }]) : "[]",
+      // Some servers greet in a binary protocol, whose control characters are of no use to a reader.
+      excerpt: keep ? responseExcerpt(greeting.replace(/[^\P{Cc}\n\t]/gu, "")) : null,
+    };
+  }
+
   private async attempt(
     check: ExecutableHttpCheck,
     options: { checkedAt: Date; runKey: string; manual?: boolean },
   ): Promise<HttpCheckResult> {
+    if (check.method === PORT_METHOD) return this.attemptPort(check, options);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     const started = this.now();

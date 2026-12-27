@@ -224,7 +224,7 @@ td .text-up, td .text-down { display: inline-flex; padding: 3px 7px; border-radi
 .builder-grid, .settings-grid, .journey-layout { display: grid; grid-template-columns: minmax(0,1.1fr) minmax(340px,.9fr); gap: 16px; align-items: start; }
 .builder-panel, .saved-panel, .policy-panel { padding: 25px; border: 1px solid var(--hairline); border-radius: 14px; background: white; box-shadow: 0 12px 34px rgba(28,30,84,.05); }
 .builder-form, .builder-panel { display: grid; gap: 15px; }.builder-panel > .eyebrow { margin-bottom: -5px; }.builder-panel > h2 { margin-bottom: -5px; }
-.form-split { display: grid; align-items: end; grid-template-columns: 1fr 1fr; gap: 10px; }.method-url { grid-template-columns: 120px 1fr; }
+.form-split { display: grid; align-items: end; grid-template-columns: 1fr 1fr; gap: 10px; }.method-url { grid-template-columns: 120px 1fr; }.port-address { grid-template-columns: 1fr 120px; }
 .saved-panel { position: sticky; top: 100px; }.saved-panel .panel-heading > svg { color: var(--primary); }
 .saved-list { display: grid; gap: 8px; }.saved-request { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 11px; padding: 14px; border: 1px solid var(--hairline); border-radius: 10px; }
 .saved-request > div:first-child { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 6px; min-width: 0; }.saved-request strong { font-size: 13px; font-weight: 500; }.saved-request code { grid-column: 1 / -1; overflow: hidden; color: var(--muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }.saved-request .button { grid-column: 1 / -1; justify-self: start; min-height: 32px; padding: 6px 11px; font-size: 11px; }
