@@ -1,10 +1,12 @@
 const RESOURCES: Record<string, { table: string; label: string }> = {
   sites: { table: "sites", label: "site" },
   checks: { table: "http_checks", label: "check" },
+  ports: { table: "http_checks", label: "port check" },
   journeys: { table: "journeys", label: "journey" },
   channels: { table: "alert_channels", label: "alert channel" },
   heartbeats: { table: "heartbeats", label: "heartbeat" },
   maintenance: { table: "maintenance_windows", label: "maintenance window" },
+  announcements: { table: "status_announcements", label: "announcement" },
   users: { table: "users", label: "team member" },
   keys: { table: "api_keys", label: "API key" },
 };
@@ -15,6 +17,10 @@ const NAMED: Record<string, string> = {
   "PUT channels/email/rules": "Changed the email rules",
   "POST notifications/test": "Sent a test alert",
   "POST auth/password": "Changed their password",
+  "POST auth/two-factor/enable": "Turned on two-factor sign-in",
+  "POST auth/two-factor/disable": "Turned off two-factor sign-in",
+  "POST auth/two-factor/recovery-codes": "Created new recovery codes",
+  "POST auth/sessions/revoke": "Signed out their other devices",
   "POST export": "Exported the setup",
   "POST import": "Imported a setup",
 };
@@ -31,14 +37,20 @@ export interface Activity {
   /** Where the affected item's name can be found. */
   lookup?: { table: string; id: number };
   incidentId?: number;
+  /** Several sites at once. */
+  bulk?: { ids: number[]; enabled: boolean };
 }
 
 /** Puts a successful change into words. null means it is not worth recording. */
-export function describeActivity(method: string, path: string, body?: { enabled?: unknown }): Activity | null {
+export function describeActivity(method: string, path: string, body?: { enabled?: unknown; ids?: unknown }): Activity | null {
   const parts = path.replace(/^\/api\//, "").split("/");
   const named = NAMED[`${method} ${parts.join("/")}`];
   if (named) return { action: named };
   if (parts[0] === "auth") return null;
+  if (method === "PATCH" && parts.join("/") === "sites/enabled") {
+    const ids = Array.isArray(body?.ids) ? body.ids.map(Number) : [];
+    return { action: body?.enabled ? "Resumed sites" : "Paused sites", bulk: { ids, enabled: Boolean(body?.enabled) } };
+  }
   if (parts[0] === "incidents") {
     return { action: ON_INCIDENT[`${method} ${parts[2]}`] ?? "Changed an incident", incidentId: Number(parts[1]) };
   }
@@ -58,7 +70,9 @@ export function describeActivity(method: string, path: string, body?: { enabled?
   const lookup = id ? { table: resource.table, id } : undefined;
   const verb =
     rest[0] === "enabled" ? (body?.enabled ? "Resumed" : "Paused")
+    : rest[0] === "end" ? "Ended"
     : rest[0] === "test" ? "Tested"
+    : rest[0] === "two-factor" ? "Reset two-factor sign-in of"
     : rest[0] === "discovery" ? "Searched for endpoints of"
     : method === "DELETE" ? "Deleted"
     : method === "POST" ? "Added"

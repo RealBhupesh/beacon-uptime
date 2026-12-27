@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ExternalLink, Save } from "lucide-react";
 import { useState, type FormEvent } from "react";
+import { AnnouncementsPanel } from "../components/AnnouncementsPanel";
+import { BadgesPanel } from "../components/BadgesPanel";
 import { SitePicker } from "../components/SitePicker";
 import { WorkspaceHeader } from "../components/WorkspaceHeader";
 import { api } from "../lib/api";
@@ -9,7 +11,7 @@ interface StatusSettings {
   enabled: boolean;
   title: string;
   description: string;
-  sites: Array<{ id: number; name: string; visible: boolean }>;
+  sites: Array<{ id: number; name: string; visible: boolean; badgeKey?: string | null }>;
 }
 
 export function StatusSettingsPage({ onLogout }: { onLogout(): Promise<void> }) {
@@ -27,6 +29,8 @@ export function StatusSettingsPage({ onLogout }: { onLogout(): Promise<void> }) 
         </section>
         {settings.error && <p className="form-error" role="alert">{settings.error.message}</p>}
         {settings.data && <Editor initial={settings.data} />}
+        {settings.data && <AnnouncementsPanel published={settings.data.enabled} />}
+        {settings.data && <BadgesPanel published={settings.data.enabled} title={settings.data.title} sites={settings.data.sites} />}
       </main>
     </div>
   );
@@ -69,6 +73,7 @@ function Editor({ initial }: { initial: StatusSettings }) {
         <h3>{initial.enabled ? "Published" : "Not published"}</h3>
         <p>{address}</p>
         {initial.enabled && <a className="button button-secondary" href="/status" target="_blank" rel="noreferrer"><ExternalLink size={14} /> Open the page</a>}
+        {initial.enabled && <p>Feed readers can follow <a href="/api/status/feed.xml">{location.origin}/api/status/feed.xml</a></p>}
         <p>Visitors see site names, status and uptime. They never see addresses, checks, error messages or who responded. Notes on an incident appear only if you mark them as public.</p>
       </aside>
     </div>

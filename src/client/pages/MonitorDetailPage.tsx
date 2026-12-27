@@ -8,6 +8,7 @@ import {
   Gauge,
   Pause,
   Play,
+  Plug,
   Settings,
   ShieldAlert,
   Trash2,
@@ -15,11 +16,13 @@ import {
   Turtle,
   Wrench,
 } from "lucide-react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { format, formatDistanceToNow } from "date-fns";
 import { useState } from "react";
 import { api, type SiteDetailData } from "../lib/api";
 import { formatUptime } from "../lib/format";
+import { intervalLabel, siteLabels } from "../lib/site-filter";
+import { SiteLabels } from "../components/SiteLabels";
 import { ApiTestsTab } from "../components/ApiTestsTab";
 import { DomainPanel } from "../components/DomainPanel";
 import { DailyUptime } from "../components/DailyUptime";
@@ -28,15 +31,17 @@ import { EvidenceDialog } from "../components/EvidenceDialog";
 import { IncidentsTab } from "../components/IncidentsTab";
 import { JourneysTab } from "../components/JourneysTab";
 import { LatencyChart } from "../components/LatencyChart";
+import { PortsTab } from "../components/PortsTab";
 import { SiteSettingsTab } from "../components/SiteSettingsTab";
 import { StatusPill } from "../components/StatusPill";
 
-type Tab = "overview" | "endpoints" | "api" | "journeys" | "incidents" | "settings";
+type Tab = "overview" | "endpoints" | "api" | "ports" | "journeys" | "incidents" | "settings";
 
 const tabs: Array<{ id: Tab; label: string; icon: typeof Activity }> = [
   { id: "overview", label: "Overview", icon: Activity },
   { id: "endpoints", label: "Endpoints", icon: Compass },
   { id: "api", label: "API Tests", icon: Braces },
+  { id: "ports", label: "Ports", icon: Plug },
   { id: "journeys", label: "Journeys", icon: Footprints },
   { id: "incidents", label: "Incidents", icon: ShieldAlert },
   { id: "settings", label: "Settings", icon: Settings },
@@ -65,6 +70,8 @@ function certificateSummary(site: SiteDetailData["site"]) {
 export function MonitorDetailPage() {
   const { id = "" } = useParams();
   const navigate = useNavigate();
+  // Set by the dashboard, so that going back keeps its filters.
+  const search = (useLocation().state as { dashboard?: string } | null)?.dashboard ?? "";
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<Tab>("overview");
   const [evidenceId, setEvidenceId] = useState<number | null>(null);
@@ -108,7 +115,7 @@ export function MonitorDetailPage() {
   return (
     <div className="app-shell">
       <header className="topbar detail-topbar">
-        <div className="brand-lockup"><span className="brand-mark"><ArrowLeft size={17} /></span><Link className="back-link" to="/">All sites</Link></div>
+        <div className="brand-lockup"><span className="brand-mark"><ArrowLeft size={17} /></span><Link className="back-link" to={{ pathname: "/", search }}>All sites</Link></div>
         <nav className="topbar-nav" aria-label="Site sections">
           <span className="nav-active">{checks.length} {checks.length === 1 ? "check" : "checks"}</span>
           <span>{journeys.length} {journeys.length === 1 ? "journey" : "journeys"}</span>
@@ -122,6 +129,7 @@ export function MonitorDetailPage() {
             <p className="eyebrow">{new URL(site.primaryUrl).hostname}</p>
             <h1>{site.name}</h1>
             <a href={site.primaryUrl} target="_blank" rel="noreferrer">{site.primaryUrl}</a>
+            <SiteLabels labels={siteLabels(site.labelsJson)} note={`Checked ${intervalLabel(site.checkIntervalMinutes)}`} />
           </div>
           <div className="detail-actions">
             <button className="button button-secondary" onClick={() => toggle.mutate(!site.enabled)} disabled={toggle.isPending}>
@@ -159,7 +167,7 @@ export function MonitorDetailPage() {
             <div className="overview-stack">
               <section className="overview-metrics">
                 <article><span>Enabled checks</span><strong>{enabledChecks.length}</strong><small>{healthyChecks} healthy at last check</small></article>
-                <article><span>30-day uptime</span><strong>{uptime === null ? "—" : <>{formatUptime(uptime)}<em>%</em></>}</strong><small>{total.toLocaleString()} scheduled results</small></article>
+                <article><span>30-day uptime</span><strong>{uptime === null ? "—" : <>{formatUptime(uptime)}<em>%</em></>}</strong><small>{total.toLocaleString()} minutes monitored across all checks</small></article>
                 <article><span>Latest response</span><strong>{primary?.lastLatencyMs ?? "—"}<em>ms</em></strong><small>{primary?.name ?? "No result yet"}</small></article>
                 <article><span>Open incidents</span><strong>{incidents.filter((incident) => !incident.closed_at).length}</strong><small>grouped at site level</small></article>
               </section>
@@ -188,6 +196,7 @@ export function MonitorDetailPage() {
           )}
           {activeTab === "endpoints" && <EndpointTab siteId={site.id} checks={checks} candidates={discoveryCandidates} />}
           {activeTab === "api" && <ApiTestsTab siteId={site.id} checks={checks} />}
+          {activeTab === "ports" && <PortsTab siteId={site.id} checks={checks} />}
           {activeTab === "journeys" && <JourneysTab siteId={site.id} journeys={journeys} sandboxHosts={parseSandboxHosts(site.sandboxHostsJson)} />}
           {activeTab === "incidents" && <IncidentsTab incidents={incidents} />}
           {activeTab === "settings" && <SiteSettingsTab site={site} />}

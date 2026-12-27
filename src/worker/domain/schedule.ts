@@ -19,10 +19,12 @@ export interface Schedule {
   repeat: "none" | "daily" | "weekly";
 }
 
-/** Wall-clock time in a zone, expressed as if it were UTC so it can be calculated with. */
-export function wallClock(timeZone: string, at: Date): number {
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat("en-US", {
+/** Creating a formatter is far slower than using one, and reports walk through a year of repeats. */
+const formatters = new Map<string, Intl.DateTimeFormat>();
+function formatterFor(timeZone: string): Intl.DateTimeFormat {
+  let formatter = formatters.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", {
       timeZone,
       hourCycle: "h23",
       year: "numeric",
@@ -31,7 +33,16 @@ export function wallClock(timeZone: string, at: Date): number {
       hour: "numeric",
       minute: "numeric",
       second: "numeric",
-    })
+    });
+    formatters.set(timeZone, formatter);
+  }
+  return formatter;
+}
+
+/** Wall-clock time in a zone, expressed as if it were UTC so it can be calculated with. */
+export function wallClock(timeZone: string, at: Date): number {
+  const parts = Object.fromEntries(
+    formatterFor(timeZone)
       .formatToParts(at)
       .map((part) => [part.type, Number(part.value)]),
   );

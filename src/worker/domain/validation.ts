@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { checkIntervalSchema, labelsSchema } from "./organize";
 import { MAX_REGIONS_PER_SITE, REGION_CODES, type Region } from "./regions";
 import { normalizePublicUrl } from "./targets";
 
@@ -25,6 +26,14 @@ export const siteInputSchema = z.object({
     .max(MAX_REGIONS_PER_SITE, `Choose at most ${MAX_REGIONS_PER_SITE} regions`)
     .transform((regions) => [...new Set(regions)])
     .optional(),
+  labels: labelsSchema.optional(),
+  checkIntervalMinutes: checkIntervalSchema.optional(),
+  uptimeTarget: z
+    .number("Enter an uptime target")
+    .min(50, "Choose an uptime target between 50 and 100")
+    .max(100, "Choose an uptime target between 50 and 100")
+    .refine((value) => Math.abs(value * 1000 - Math.round(value * 1000)) < 1e-6, "Uptime targets can have at most three decimals")
+    .optional(),
 });
 
 export type SiteInput = z.input<typeof siteInputSchema>;
@@ -38,6 +47,9 @@ export interface ValidatedSiteInput {
   domainMonitoring?: boolean;
   dnsAddresses?: boolean;
   regions?: Region[];
+  labels?: string[];
+  checkIntervalMinutes?: number;
+  uptimeTarget?: number;
 }
 
 export function validateSiteInput(input: SiteInput): ValidatedSiteInput {

@@ -22,6 +22,9 @@ export function LatencyChart({ checks, results }: LatencyChartProps) {
       state: result.state,
     }));
 
+  // Sparse checks span days, where a bare time of day would be ambiguous.
+  const days = new Set(points.map((point) => point.at.split(", ")[0])).size > 2;
+
   return (
     <article className="chart-panel">
       <div className="panel-heading">
@@ -42,7 +45,7 @@ export function LatencyChart({ checks, results }: LatencyChartProps) {
             <AreaChart data={points} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
               <defs><linearGradient id="latency-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="#8e8cff" stopOpacity=".4" /><stop offset="1" stopColor="#8e8cff" stopOpacity="0" /></linearGradient></defs>
               <CartesianGrid vertical={false} stroke="#30366f" />
-              <XAxis dataKey="at" tickFormatter={(value: string) => value.split(", ")[1]} tick={{ fill: "#aeb4dc", fontSize: 11 }} tickLine={false} axisLine={false} minTickGap={48} />
+              <XAxis dataKey="at" tickFormatter={(value: string) => value.split(", ")[days ? 0 : 1]} tick={{ fill: "#aeb4dc", fontSize: 11 }} tickLine={false} axisLine={false} minTickGap={48} />
               <YAxis tick={{ fill: "#aeb4dc", fontSize: 11 }} tickLine={false} axisLine={false} width={48} />
               <Tooltip
                 contentStyle={{ background: "#1c1e54", border: "1px solid #454b8f", borderRadius: "8px" }}

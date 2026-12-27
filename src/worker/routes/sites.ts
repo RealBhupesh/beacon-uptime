@@ -9,6 +9,8 @@ import {
   type SiteInput,
   type ValidatedSiteInput,
 } from "../domain/validation";
+import { bulkEnabledSchema } from "../domain/organize";
+import { parseInput } from "../domain/settings";
 import type { Env } from "../types";
 import { parseId, readEnabled } from "./params";
 
@@ -117,8 +119,20 @@ export function createSitesRoutes(dependencies: Dependencies = {}) {
       domainMonitoring: input.domainMonitoring,
       dnsAddresses: input.dnsAddresses,
       regionsJson: input.regions && JSON.stringify(input.regions),
+      labelsJson: input.labels && JSON.stringify(input.labels),
+      checkIntervalMinutes: input.checkIntervalMinutes,
+      uptimeTarget: input.uptimeTarget,
     });
     return site ? context.json(site) : context.json({ error: "Site not found" }, 404);
+  });
+
+  routes.patch("/enabled", async (context) => {
+    const { ids, enabled } = parseInput(bulkEnabledSchema, await context.req.json());
+    const repository = context.var.repository as unknown as D1Repository;
+    const changed = await repository.setSitesEnabled(ids, enabled);
+    return changed
+      ? context.json({ changed })
+      : context.json({ error: "Nothing was changed because one of these sites no longer exists. Reload the page and try again" }, 404);
   });
 
   routes.patch("/:id/enabled", async (context) => {

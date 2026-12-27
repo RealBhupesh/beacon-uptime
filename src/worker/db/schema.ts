@@ -1,4 +1,4 @@
-import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const monitors = sqliteTable("monitors", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -84,11 +84,16 @@ export const sites = sqliteTable("sites", {
   sandboxHostsJson: text("sandbox_hosts_json").notNull().default("[]"),
   discoveryEnabled: integer("discovery_enabled", { mode: "boolean" }).notNull().default(true),
   statusVisible: integer("status_visible", { mode: "boolean" }).notNull().default(false),
+  /** Names the site in public badge addresses instead of its id. */
+  statusKey: text("status_key").unique("sites_status_key_idx"),
   slowFactor: integer("slow_factor").notNull().default(3),
   slowSince: text("slow_since"),
   domainMonitoring: integer("domain_monitoring", { mode: "boolean" }).notNull().default(true),
   dnsAddresses: integer("dns_addresses", { mode: "boolean" }).notNull().default(false),
   regionsJson: text("regions_json").notNull().default("[]"),
+  labelsJson: text("labels_json").notNull().default("[]"),
+  checkIntervalMinutes: integer("check_interval_minutes").notNull().default(1),
+  uptimeTarget: real("uptime_target").notNull().default(99.9),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
@@ -98,7 +103,7 @@ export const httpChecks = sqliteTable(
   {
     id: integer("id").primaryKey({ autoIncrement: true }),
     siteId: integer("site_id").notNull().references(() => sites.id, { onDelete: "cascade" }),
-    kind: text("kind", { enum: ["primary", "discovered", "manual"] }).notNull(),
+    kind: text("kind", { enum: ["primary", "discovered", "manual", "port"] }).notNull(),
     name: text("name").notNull(),
     url: text("url").notNull(),
     method: text("method").notNull().default("GET"),
@@ -196,7 +201,10 @@ export const siteIncidents = sqliteTable(
     cause: text("cause").notNull(),
     openingMessage: text("opening_message").notNull(),
   },
-  (table) => [index("site_incidents_site_time_idx").on(table.siteId, table.openedAt)],
+  (table) => [
+    index("site_incidents_site_time_idx").on(table.siteId, table.openedAt),
+    index("site_incidents_closed_idx").on(table.closedAt),
+  ],
 );
 
 export const incidentEvents = sqliteTable(
@@ -294,10 +302,10 @@ export const journeyResults = sqliteTable(
   ],
 );
 
-/** Slack, Discord and webhook destinations. The envelope holds the encrypted webhook URL. */
+/** Where alerts go besides email. The envelope holds the encrypted address, key or token. */
 export const alertChannels = sqliteTable("alert_channels", {
   id: integer("id").primaryKey({ autoIncrement: true }),
-  kind: text("kind", { enum: ["slack", "discord", "webhook"] }).notNull(),
+  kind: text("kind", { enum: ["slack", "discord", "teams", "telegram", "pagerduty", "ntfy", "webhook"] }).notNull(),
   name: text("name").notNull(),
   host: text("host").notNull(),
   enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
@@ -485,4 +493,34 @@ export const auditLog = sqliteTable(
     target: text("target"),
   },
   (table) => [index("audit_log_time_idx").on(table.occurredAt)],
+);
+
+export const statusAnnouncements = sqliteTable("status_announcements", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  uid: text("uid").notNull().unique(),
+  name: text("name").notNull(),
+  body: text("body").notNull(),
+  severity: text("severity", { enum: ["info", "warning", "outage"] }).notNull(),
+  endsAt: text("ends_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const twoFactor = sqliteTable(
+  "two_factor",
+  {
+    /** "owner" or "user:<id>"; the owner has no row in users. */
+    account: text("account").primaryKey(),
+    userId: integer("user_id").references(() => users.id, { onDelete: "cascade" }),
+    /** Encrypted with ENCRYPTION_KEY. */
+    secretJson: text("secret_json").notNull(),
+    /** null while setup is waiting for its first code. */
+    enabledAt: text("enabled_at"),
+    /** The newest time step a code was accepted for; older or equal ones are refused. */
+    lastStep: integer("last_step").notNull().default(0),
+    /** SHA-256 hashes of the unused recovery codes, each followed by a space. */
+    recoveryHashes: text("recovery_hashes").notNull().default(""),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("two_factor_user_idx").on(table.userId)],
 );

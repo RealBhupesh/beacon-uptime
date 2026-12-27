@@ -7,6 +7,7 @@ import { D1Repository, MAX_SITES } from "./db/repository";
 import type { AppContext } from "./context";
 import { AccessStore } from "./db/access-store";
 import { MaintenanceStore } from "./db/maintenance-store";
+import { accountOf, TwoFactorStore } from "./db/two-factor-store";
 import { hashApiKey, passwordSchema, type Principal } from "./domain/access";
 import { describeActivity } from "./domain/activity";
 import { createPasswordHash, createSessionToken, readSessionToken, verifyPassword } from "./domain/auth";
@@ -16,19 +17,25 @@ import { maintenanceEnd } from "./domain/maintenance";
 import { isAllowedMutationOrigin } from "./domain/security";
 import { InputError, parseInput } from "./domain/settings";
 import { createAccessRoutes } from "./routes/access";
+import { createAnnouncementsRoutes } from "./routes/announcements";
 import { createChannelsRoutes } from "./routes/channels";
 import { createChecksRoutes } from "./routes/checks";
+import { createPortsRoutes } from "./routes/ports";
 import { createHeartbeatsRoutes, createPingRoutes } from "./routes/heartbeats";
 import { createJourneysRoutes } from "./routes/journeys";
 import { createIncidentsRoutes, createMaintenanceRoutes, createSettingsRoutes } from "./routes/operations";
 import { parseId } from "./routes/params";
+import { allowEmbedding, createPublicStatusRoutes } from "./routes/public-status";
+import { createReportsRoutes } from "./routes/reports";
 import { createSitesRoutes } from "./routes/sites";
+import { createTwoFactorRoutes } from "./routes/two-factor";
 import { runQueueBatch, runScheduled } from "./scheduled";
 import { sendTestAlert } from "./services/alert-delivery";
 import { exportBackup, exportSchema, importBackup, importSchema } from "./services/backup";
 import { RegionProbe } from "./services/region-probe";
 import type { MonitorQueueMessage } from "./services/scheduler";
-import { forgetStatusPage, publicStatus } from "./services/status-page";
+import { spendSignInCode } from "./services/second-factor";
+import { forgetStatusPage } from "./services/status-page";
 import type { Env } from "./types";
 
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
@@ -60,6 +67,8 @@ app.use("/api/ping/*", async (context, next) => {
 });
 app.route("/api/ping", createPingRoutes());
 
+// Outside secureHeaders, which would otherwise have the last word on who may embed a badge.
+app.use("/api/status/badge/*", allowEmbedding);
 app.use("/api/*", secureHeaders({ xFrameOptions: "DENY", referrerPolicy: "no-referrer" }));
 const limitBody = (kilobytes: number) =>
   bodyLimit({
@@ -91,12 +100,7 @@ app.get("/api/health", async (context) => {
 });
 
 /** Unauthenticated on purpose, and answers only once the owner has published the page. */
-app.get("/api/status", async (context) => {
-  const page = await publicStatus(context.env.DB);
-  if (!page) return context.json({ error: "There is no public status page here" }, 404);
-  context.header("cache-control", "public, max-age=15");
-  return context.json(page);
-});
+app.route("/api/status", createPublicStatusRoutes());
 
 app.use("/api/*", async (context, next) => {
   const problems = authConfigProblems(context.env);
@@ -129,7 +133,7 @@ async function tooManyAttempts(context: Context<AppContext>, client: string): Pr
 }
 
 app.post("/api/auth/login", async (context) => {
-  const body = await context.req.json<{ username?: unknown; password?: unknown } | null>();
+  const body = await context.req.json<{ username?: unknown; password?: unknown; code?: unknown } | null>();
   const password = body?.password;
   const username = typeof body?.username === "string" ? body.username.trim().toLowerCase().slice(0, 100) : "";
   const isOwner = username === "" || username === "owner";
@@ -147,10 +151,27 @@ app.post("/api/auth/login", async (context) => {
   const valid = await verifyPassword(password, user?.passwordHash ?? context.env.ADMIN_PASSWORD_HASH);
   if (!valid || (!isOwner && !user?.enabled)) return context.json(rejected, 401);
 
+  const secondFactor = new TwoFactorStore(context.env.DB);
+  const account = accountOf(user?.id);
+  // Read before the second factor: if that is being turned on right now, this session must be among the ended ones.
+  const session = user ? { uid: user.id, ver: user.sessionVersion } : { ver: await secondFactor.ownerSessionVersion() };
+  let signedIn = "Signed in";
+  if ((await secondFactor.get(account))?.enabledAt) {
+    // No session and no reset of any limit yet: the password alone proves only half.
+    if (body?.code === undefined) return context.json({ authenticated: false, codeRequired: true });
+    const spent = await spendSignInCode(context.env, context.var.repository, account, body.code);
+    if ("failure" in spent) {
+      const { error, status, retryAfter } = spent.failure;
+      if (retryAfter) context.header("retry-after", String(retryAfter));
+      return context.json({ error, codeRequired: true }, status === 400 ? 401 : status);
+    }
+    if (spent.accepted === "recovery") signedIn = "Signed in with a recovery code";
+  }
+
   await context.var.repository.clearLoginAttempts(client);
-  await startSession(context, user && { uid: user.id, ver: user.sessionVersion });
+  await startSession(context, session);
   if (user) await access.recordLogin(user.id);
-  await record(context, user?.name ?? "Owner", "Signed in");
+  await record(context, user?.name ?? "Owner", signedIn);
   return context.json({ authenticated: true });
 });
 
@@ -164,7 +185,10 @@ async function identify(context: Context<AppContext>): Promise<Principal | null>
   const token = getCookie(context, "beacon_session");
   const claims = token ? await readSessionToken(token, sessionSigningKey(context.env)) : null;
   if (!claims) return null;
-  if (claims.uid === undefined) return { kind: "owner", id: null, name: "Owner", role: "admin" };
+  if (claims.uid === undefined) {
+    const current = await new TwoFactorStore(context.env.DB).ownerSessionVersion();
+    return (claims.ver ?? 1) === current ? { kind: "owner", id: null, name: "Owner", role: "admin" } : null;
+  }
   // Looked up every time, so removing someone or changing their role takes effect at once.
   const user = await access.getUser(claims.uid);
   if (!user?.enabled || user.sessionVersion !== claims.ver) return null;
@@ -198,7 +222,7 @@ app.use("/api/*", async (context, next) => {
   const { method, path } = context.req;
   if (READ_METHODS.includes(method)) return next();
   // Read up front: a deleted item has no name left afterwards. Hono keeps the parsed body for the route.
-  const body = path.endsWith("/enabled") ? await context.req.json<{ enabled?: unknown }>().catch(() => undefined) : undefined;
+  const body = path.endsWith("/enabled") ? await context.req.json<{ enabled?: unknown; ids?: unknown }>().catch(() => undefined) : undefined;
   const activity = describeActivity(method, path, body);
   let target: string | null = null;
   if (activity?.lookup) {
@@ -209,11 +233,17 @@ app.use("/api/*", async (context, next) => {
       .prepare("SELECT s.name FROM site_incidents i JOIN sites s ON s.id = i.site_id WHERE i.id = ?1")
       .bind(activity.incidentId)
       .first<string>("name");
+  } else if (activity?.bulk) {
+    // Only the sites this really changes.
+    target = await context.env.DB
+      .prepare("SELECT group_concat(name, ', ') AS names FROM sites WHERE enabled <> ?2 AND id IN (SELECT value FROM json_each(?1))")
+      .bind(JSON.stringify(activity.bulk.ids), activity.bulk.enabled ? 1 : 0)
+      .first<string>("names");
   }
   await next();
   if (!context.res.ok) return;
   forgetStatusPage();
-  if (!activity) return;
+  if (!activity || (activity.bulk && target === null)) return;
   if (target === null && context.res.status === 201) {
     const created = await context.res.clone().json<Record<string, { name?: string } | string>>().catch(() => null);
     const item = [created, created?.site, created?.check, created?.journey].find((entry) => entry && typeof entry === "object" && "name" in entry);
@@ -251,14 +281,18 @@ app.post("/api/auth/password", async (context) => {
   return context.json({ changed: true });
 });
 
+app.route("/api/auth", createTwoFactorRoutes({ startSession, tooManyAttempts }));
 app.route("/api/sites", createSitesRoutes());
 app.route("/api/sites/:siteId/checks", createChecksRoutes());
+app.route("/api/sites/:siteId/ports", createPortsRoutes());
 app.route("/api/sites/:siteId/journeys", createJourneysRoutes());
 app.route("/api/channels", createChannelsRoutes());
 app.route("/api/heartbeats", createHeartbeatsRoutes());
 app.route("/api/incidents", createIncidentsRoutes());
+app.route("/api/announcements", createAnnouncementsRoutes());
 app.route("/api/maintenance", createMaintenanceRoutes());
 app.route("/api/settings", createSettingsRoutes());
+app.route("/api/reports", createReportsRoutes());
 app.route("/api/access", createAccessRoutes());
 
 app.post("/api/export", async (context) =>

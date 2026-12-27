@@ -15,6 +15,8 @@ export interface SiteSummary {
   recent_latency: number[];
   slow_since?: string | null;
   maintenance_until?: string | null;
+  labels_json?: string;
+  check_interval_minutes?: number;
 }
 
 export interface DashboardData {
@@ -102,11 +104,24 @@ export interface CheckEvidence {
 
 export type PublicStatus = "operational" | "degraded" | "outage" | "maintenance" | "unknown";
 
+export interface Announcement {
+  id: number;
+  name: string;
+  body: string;
+  severity: "info" | "warning" | "outage";
+  endsAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  active: boolean;
+}
+
 export interface StatusPageData {
   title: string;
   description: string;
   updatedAt: string;
   overall: PublicStatus;
+  /** Missing only in an answer cached from before an upgrade. */
+  announcements?: Array<Omit<Announcement, "id" | "active">>;
   sites: Array<{ name: string; status: PublicStatus; uptime30d: number | null; daily: SiteDetailData["daily"] }>;
   incidents: Array<{ site: string; openedAt: string; closedAt: string | null; updates: Array<{ body: string; createdAt: string }> }>;
   maintenance: Array<{ name: string; sites: string[]; activeUntil: string | null; startsAt: string | null; durationMinutes: number }>;
@@ -114,7 +129,7 @@ export interface StatusPageData {
 
 export interface AlertChannel {
   id: number;
-  kind: "slack" | "discord" | "webhook";
+  kind: "slack" | "discord" | "teams" | "telegram" | "pagerduty" | "ntfy" | "webhook";
   name: string;
   host: string;
   enabled: boolean;
@@ -146,6 +161,9 @@ export interface SiteInput {
   domainMonitoring?: boolean;
   dnsAddresses?: boolean;
   regions?: string[];
+  labels?: string[];
+  checkIntervalMinutes?: number;
+  uptimeTarget?: number;
 }
 
 export interface SiteDetailData {
@@ -165,6 +183,9 @@ export interface SiteDetailData {
     domainMonitoring?: boolean;
     dnsAddresses?: boolean;
     regionsJson?: string;
+    labelsJson?: string;
+    checkIntervalMinutes?: number;
+    uptimeTarget?: number;
   };
   maintenanceUntil?: string | null;
   domain?: {
@@ -178,7 +199,7 @@ export interface SiteDetailData {
   checks: Array<{
     id: number;
     siteId: number;
-    kind: "primary" | "discovered" | "manual";
+    kind: "primary" | "discovered" | "manual" | "port";
     name: string;
     url: string;
     method: string;

@@ -3,6 +3,8 @@ import { Save } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { REGIONS } from "../../worker/domain/regions";
 import { api, type DashboardData, type SiteDetailData } from "../lib/api";
+import { parseLabels, siteLabels } from "../lib/site-filter";
+import { OrganizeFields } from "./OrganizeFields";
 
 const SLOWDOWNS = [[0, "Never"], [2, "2× its normal"], [3, "3× its normal"], [5, "5× its normal"], [10, "10× its normal"]] as const;
 const MAX_REGIONS = 3;
@@ -24,6 +26,9 @@ export function SiteSettingsTab({ site }: SiteSettingsTabProps) {
   const [domainMonitoring, setDomainMonitoring] = useState(site.domainMonitoring ?? true);
   const [dnsAddresses, setDnsAddresses] = useState(site.dnsAddresses ?? false);
   const [regions, setRegions] = useState(() => JSON.parse(site.regionsJson ?? "[]") as string[]);
+  const [labels, setLabels] = useState(() => siteLabels(site.labelsJson).join(", "));
+  const [checkIntervalMinutes, setCheckIntervalMinutes] = useState(site.checkIntervalMinutes ?? 1);
+  const [uptimeTarget, setUptimeTarget] = useState(String(site.uptimeTarget ?? 99.9));
   const dashboard = useQuery({ queryKey: ["dashboard"], queryFn: () => api<DashboardData>("/api/dashboard") });
   const save = useMutation({
     mutationFn: () =>
@@ -39,6 +44,9 @@ export function SiteSettingsTab({ site }: SiteSettingsTabProps) {
           domainMonitoring,
           dnsAddresses,
           regions,
+          labels: parseLabels(labels),
+          checkIntervalMinutes,
+          uptimeTarget: Number(uptimeTarget),
         }),
       }),
     onSuccess: () => queryClient.invalidateQueries(),
@@ -56,9 +64,11 @@ export function SiteSettingsTab({ site }: SiteSettingsTabProps) {
         <h2>Control the boundary.</h2>
         <label>Site name<input required maxLength={80} value={name} onChange={(event) => setName(event.target.value)} /></label>
         <label>Primary URL<input required type="url" value={primaryUrl} onChange={(event) => setPrimaryUrl(event.target.value)} /></label>
+        <OrganizeFields labels={labels} interval={checkIntervalMinutes} onLabels={setLabels} onInterval={setCheckIntervalMinutes} />
         <label>TLS warning threshold<div className="input-suffix"><input type="number" min={1} max={90} value={certificateWarningDays} onChange={(event) => setCertificateWarningDays(Number(event.target.value))} /><span>days</span></div></label>
         <label>Sandbox hosts <span>comma separated</span><textarea rows={4} value={sandboxHosts} onChange={(event) => setSandboxHosts(event.target.value)} placeholder="sandbox.example.com, api-test.example.com" /></label>
         <label className="check-line"><input type="checkbox" checked={discoveryEnabled} onChange={(event) => setDiscoveryEnabled(event.target.checked)} /><span><strong>Public discovery enabled</strong><small>Reruns remain read-only and same-origin.</small></span></label>
+        <label>Uptime target <span>used in reports</span><div className="input-suffix"><input required type="number" min={50} max={100} step={0.001} value={uptimeTarget} onChange={(event) => setUptimeTarget(event.target.value)} /><span>%</span></div></label>
         <label>Report the site as slow at<select value={slowFactor} onChange={(event) => setSlowFactor(Number(event.target.value))}>
           {!SLOWDOWNS.some(([factor]) => factor === slowFactor) && <option value={slowFactor}>{slowFactor}× its normal</option>}
           {SLOWDOWNS.map(([factor, label]) => <option key={factor} value={factor}>{label}</option>)}
@@ -82,7 +92,7 @@ export function SiteSettingsTab({ site }: SiteSettingsTabProps) {
         <p className="eyebrow">Safety policy</p>
         <h3>Production remains read-only.</h3>
         <p>Only manually created checks may use mutating methods. Browser journeys and checkout probes must stay on the sandbox hosts listed here.</p>
-        <dl><div><dt>Automatic methods</dt><dd>GET · HEAD · OPTIONS</dd></div><div><dt>Response limit</dt><dd>First 1 MB</dd></div><div><dt>Request timeout</dt><dd>10 seconds</dd></div><div><dt>Raw retention</dt><dd>30 days</dd></div></dl>
+        <dl><div><dt>Automatic methods</dt><dd>GET · HEAD · OPTIONS</dd></div><div><dt>Response limit</dt><dd>First 1 MB</dd></div><div><dt>Request timeout</dt><dd>10 seconds</dd></div><div><dt>Raw retention</dt><dd>30 days</dd></div><div><dt>Report history</dt><dd>13 months</dd></div></dl>
       </aside>
     </div>
   );

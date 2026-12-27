@@ -22,6 +22,15 @@ export class SettingsStore {
       .run();
   }
 
+  /** A random name for this Beacon, chosen on first use and never changed. */
+  async workspaceId(): Promise<string> {
+    const id = await this.database
+      .prepare("INSERT INTO system_state (key, value) VALUES ('workspace_id', ?1) ON CONFLICT (key) DO UPDATE SET value = value RETURNING value")
+      .bind(crypto.randomUUID())
+      .first<string>("value");
+    return id!;
+  }
+
   async alerts(): Promise<AlertSettings & { updatedAt: string | null }> {
     const stored = JSON.parse((await this.read("alert_settings")) ?? "{}") as { updatedAt?: string };
     const parsed = alertSettingsSchema.safeParse(stored);
@@ -46,6 +55,11 @@ export class SettingsStore {
   }
 
   async saveStatusPage(settings: StatusPageSettings): Promise<void> {
-    await this.write("status_page", settings);
+    await this.write("status_page", { ...settings, updatedAt: new Date().toISOString() });
+  }
+
+  async statusPageSavedAt(): Promise<string | null> {
+    const stored = JSON.parse((await this.read("status_page")) ?? "{}") as { updatedAt?: string };
+    return stored.updatedAt ?? null;
   }
 }

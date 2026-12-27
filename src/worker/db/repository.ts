@@ -1,9 +1,11 @@
-import { and, asc, desc, eq, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { alertStatements, compactTime } from "./alert-queue";
 import { LimitError } from "../domain/errors";
 import { maintenanceEnd } from "../domain/maintenance";
+import { historyStartFor, retentionCutoff } from "../domain/retention";
 import type { HeartbeatTransition } from "../domain/heartbeats";
+import { overtakenBy, pageSubject } from "../domain/pagerduty";
 import { MaintenanceStore } from "./maintenance-store";
 import {
   alertChannels,
@@ -157,6 +159,8 @@ export class D1Repository {
   async getSiteDetail(id: number) {
     const site = await this.db.select().from(sites).where(eq(sites.id, id)).get();
     if (!site) return null;
+    // Older incidents are kept for reports only and no longer have their timeline.
+    const since = retentionCutoff().toISOString();
     const [checkRows, secretRows, candidateRows, journeyRows, incidentRows, incidentJourneyRows, warningRows, eventRows, noteRows, domain, windows] = await Promise.all([
       this.db.select().from(httpChecks).where(eq(httpChecks.siteId, id)).orderBy(asc(httpChecks.id)),
       this.db
@@ -183,12 +187,12 @@ export class D1Repository {
            FROM site_incidents i
            LEFT JOIN incident_checks ic ON ic.incident_id = i.id
            LEFT JOIN http_checks hc ON hc.id = ic.check_id
-           WHERE i.site_id = ?1
+           WHERE i.site_id = ?1 AND (i.closed_at IS NULL OR i.closed_at >= ?2)
            GROUP BY i.id
            ORDER BY i.opened_at DESC
            LIMIT 100`,
         )
-        .bind(id)
+        .bind(id, since)
         .all(),
       this.binding
         .prepare(
@@ -197,9 +201,9 @@ export class D1Repository {
            FROM incident_journeys ij
            JOIN journeys j ON j.id = ij.journey_id
            JOIN site_incidents i ON i.id = ij.incident_id
-           WHERE i.site_id = ?1`,
+           WHERE i.site_id = ?1 AND (i.closed_at IS NULL OR i.closed_at >= ?2)`,
         )
-        .bind(id)
+        .bind(id, since)
         .all(),
       this.db
         .select()
@@ -217,17 +221,17 @@ export class D1Repository {
           `SELECT e.incident_id, e.kind, e.occurred_at, e.message, c.name
            FROM incident_events e JOIN site_incidents i ON i.id = e.incident_id
            LEFT JOIN http_checks c ON c.id = e.check_id
-           WHERE i.site_id = ?1 ORDER BY e.id DESC LIMIT 1000`,
+           WHERE i.site_id = ?1 AND (i.closed_at IS NULL OR i.closed_at >= ?2) ORDER BY e.id DESC LIMIT 1000`,
         )
-        .bind(id)
+        .bind(id, since)
         .all(),
       this.binding
         .prepare(
           `SELECT n.id, n.incident_id, n.author, n.body, n.public, n.created_at
            FROM incident_notes n JOIN site_incidents i ON i.id = n.incident_id
-           WHERE i.site_id = ?1 ORDER BY n.id`,
+           WHERE i.site_id = ?1 AND (i.closed_at IS NULL OR i.closed_at >= ?2) ORDER BY n.id`,
         )
-        .bind(id)
+        .bind(id, since)
         .all(),
       this.db.select().from(siteDomains).where(eq(siteDomains.siteId, id)).get(),
       new MaintenanceStore(this.binding).list(),
@@ -316,6 +320,9 @@ export class D1Repository {
     domainMonitoring?: boolean;
     dnsAddresses?: boolean;
     regions?: string[];
+    labels?: string[];
+    checkIntervalMinutes?: number;
+    uptimeTarget?: number;
   }) {
     const now = new Date().toISOString();
     const existing = await this.db.select({ count: sql<number>`count(*)` }).from(sites).get();
@@ -332,6 +339,9 @@ export class D1Repository {
         domainMonitoring: input.domainMonitoring,
         dnsAddresses: input.dnsAddresses,
         regionsJson: input.regions && JSON.stringify(input.regions),
+        labelsJson: input.labels && JSON.stringify(input.labels),
+        checkIntervalMinutes: input.checkIntervalMinutes,
+        uptimeTarget: input.uptimeTarget,
         createdAt: now,
         updatedAt: now,
       })
@@ -371,12 +381,37 @@ export class D1Repository {
         .set({ url: input.primaryUrl, name: input.name, updatedAt: new Date().toISOString() })
         .where(and(eq(httpChecks.siteId, id), eq(httpChecks.kind, "primary")));
     }
+    if (input.enabled && !previous.enabled) {
+      // A check changed since its last run is due at once, see listDueHttpChecks.
+      await this.db.update(httpChecks).set({ updatedAt: new Date().toISOString() }).where(eq(httpChecks.siteId, id));
+    }
     const rows = await this.db
       .update(sites)
       .set({ ...input, updatedAt: new Date().toISOString() })
       .where(eq(sites.id, id))
       .returning();
     return rows[0];
+  }
+
+  /** Pauses or resumes all of the sites, or none if one is missing. Returns those that changed. */
+  async setSitesEnabled(ids: number[], enabled: boolean): Promise<{ id: number; name: string }[] | null> {
+    const now = new Date().toISOString();
+    const list = JSON.stringify([...new Set(ids)]);
+    const chosen = "SELECT value FROM json_each(?1)";
+    const allExist = `(SELECT COUNT(*) FROM sites WHERE id IN (${chosen})) = json_array_length(?1)`;
+    const [present, , changed] = await this.binding.batch<Record<string, unknown>>([
+      this.binding.prepare(`SELECT ${allExist} AS present`).bind(list),
+      this.binding
+        .prepare(
+          `UPDATE http_checks SET updated_at = ?2 WHERE ?3 = 1 AND ${allExist}
+             AND site_id IN (SELECT id FROM sites WHERE enabled = 0 AND id IN (${chosen}))`,
+        )
+        .bind(list, now, enabled ? 1 : 0),
+      this.binding
+        .prepare(`UPDATE sites SET enabled = ?3, updated_at = ?2 WHERE enabled <> ?3 AND id IN (${chosen}) AND ${allExist} RETURNING id, name`)
+        .bind(list, now, enabled ? 1 : 0),
+    ]);
+    return present.results[0].present ? (changed.results as { id: number; name: string }[]) : null;
   }
 
   async deleteSite(id: number): Promise<void> {
@@ -395,9 +430,30 @@ export class D1Repository {
       .leftJoin(httpCheckSecrets, eq(httpCheckSecrets.checkId, httpChecks.id));
   }
 
-  async listDueHttpChecks(limit = MAX_ENABLED_CHECKS) {
+  /**
+   * Each check has fixed minutes on the clock, shifted by its id so that checks do not all fall on
+   * the same one. It is due when it has not run since the latest of those minutes, so a late or
+   * skipped cron run delays a check by that much and never by a whole interval. Whatever is failing,
+   * or was edited or resumed since its last run, is due every minute.
+   */
+  async listDueHttpChecks(limit = MAX_ENABLED_CHECKS, now = new Date()) {
+    const minute = Math.floor(now.getTime() / 60_000);
     return this.dueChecks()
-      .where(and(eq(httpChecks.enabled, true), eq(sites.enabled, true)))
+      .where(
+        and(
+          eq(httpChecks.enabled, true),
+          eq(sites.enabled, true),
+          or(
+            eq(sites.checkIntervalMinutes, 1),
+            eq(sites.currentStatus, "down"),
+            eq(httpChecks.currentStatus, "down"),
+            isNull(httpChecks.lastCheckedAt),
+            sql`${httpChecks.lastCheckedAt} < ${httpChecks.updatedAt}`,
+            sql`CAST(strftime('%s', ${httpChecks.lastCheckedAt}) AS INTEGER) / 60
+              < ${minute} - (${minute} + ${httpChecks.id}) % ${sites.checkIntervalMinutes}`,
+          ),
+        ),
+      )
       .orderBy(asc(httpChecks.lastCheckedAt), asc(httpChecks.id))
       .limit(limit);
   }
@@ -429,7 +485,7 @@ export class D1Repository {
 
   async createHttpCheck(input: typeof httpChecks.$inferInsert) {
     if (input.enabled !== false && (await this.countEnabledHttpChecks()) >= MAX_ENABLED_CHECKS) {
-      throw new LimitError("Enabled HTTP check limit reached");
+      throw new LimitError("Enabled check limit reached");
     }
     const now = new Date().toISOString();
     const rows = await this.db
@@ -443,7 +499,7 @@ export class D1Repository {
     if (input.enabled === true) {
       const current = await this.getHttpCheck(id);
       if (current && !current.enabled && (await this.countEnabledHttpChecks()) >= MAX_ENABLED_CHECKS) {
-        throw new LimitError("Enabled HTTP check limit reached");
+        throw new LimitError("Enabled check limit reached");
       }
     }
     const rows = await this.db
@@ -493,6 +549,19 @@ export class D1Repository {
     return this.db.select().from(httpCheckSecrets).where(eq(httpCheckSecrets.checkId, checkId)).get();
   }
 
+  /**
+   * Daily statistics count minutes, not checks: a failing site is checked every minute and a healthy
+   * one perhaps every 15, so counting checks would make a short outage look 15 times longer. A
+   * success stands for the time since the previous check, at most one interval. A failure stands for
+   * its own minute, because the check before it passed or was itself a minute ago.
+   */
+  private representedMinutes(checkId: number, checkedAt: string) {
+    return sql<number>`(SELECT CASE
+        WHEN c.last_checked_at IS NULL OR c.last_checked_at < c.updated_at THEN 1
+        ELSE MAX(1, MIN(s.check_interval_minutes, CAST(ROUND((julianday(${checkedAt}) - julianday(c.last_checked_at)) * 1440) AS INTEGER)))
+      END FROM http_checks c JOIN sites s ON s.id = c.site_id WHERE c.id = ${checkId})`;
+  }
+
   async recordHttpCheckResult(input: typeof httpCheckResults.$inferInsert): Promise<boolean> {
     const inserted = await this.db
       .insert(httpCheckResults)
@@ -524,25 +593,27 @@ export class D1Repository {
       const up = input.state === "healthy" || input.state === "degraded" ? 1 : 0;
       // Only successful responses describe how fast a site is; a timeout would drown them out.
       const latency = up ? input.latencyMs : 0;
+      const minutes = up ? this.representedMinutes(input.checkId, input.checkedAt) : sql<number>`1`;
       await this.db.batch([
-        updateCheck,
+        // Before the check is updated, because the weight depends on its previous run.
         this.db
           .insert(checkDailyStats)
           .values({
             checkId: input.checkId,
             day: input.checkedAt.slice(0, 10),
-            total: 1,
-            up,
-            latencyTotalMs: latency,
+            total: minutes,
+            up: sql`${minutes} * ${up}`,
+            latencyTotalMs: sql`${minutes} * ${latency}`,
           })
           .onConflictDoUpdate({
             target: [checkDailyStats.checkId, checkDailyStats.day],
             set: {
-              total: sql`${checkDailyStats.total} + 1`,
-              up: sql`${checkDailyStats.up} + ${up}`,
-              latencyTotalMs: sql`${checkDailyStats.latencyTotalMs} + ${latency}`,
+              total: sql`${checkDailyStats.total} + excluded.total`,
+              up: sql`${checkDailyStats.up} + excluded.up`,
+              latencyTotalMs: sql`${checkDailyStats.latencyTotalMs} + excluded.latency_total_ms`,
             },
           }),
+        updateCheck,
       ]);
     }
     return true;
@@ -1171,6 +1242,27 @@ export class D1Repository {
       .run();
   }
 
+  /**
+   * Whether a newer alert on the same channel already says the opposite. Retries are independent, so
+   * an outage could otherwise reach PagerDuty after its recovery and stay open there for good.
+   */
+  async isOvertaken(alert: typeof notifications.$inferSelect, subject: string): Promise<boolean> {
+    const kinds = overtakenBy(alert.kind).filter((kind) => kind !== "test");
+    if (kinds.length === 0 || alert.channelId === null) return false;
+    const newer = await this.db
+      .select()
+      .from(notifications)
+      .where(
+        and(
+          eq(notifications.channelId, alert.channelId),
+          gt(notifications.id, alert.id),
+          sql`${notifications.siteId} IS ${alert.siteId}`,
+          inArray(notifications.kind, kinds),
+        ),
+      );
+    return newer.some((other) => pageSubject(other) === subject);
+  }
+
   async updateNotification(id: number, input: Partial<typeof notifications.$inferInsert>) {
     await this.db.update(notifications).set(input).where(eq(notifications.id, id));
   }
@@ -1384,16 +1476,20 @@ export class D1Repository {
       `DELETE FROM journey_results WHERE id IN (
          SELECT r.id FROM journeys j CROSS JOIN journey_results r
            ON r.journey_id = j.id AND r.checked_at < ?1 LIMIT ?2)`,
-      `DELETE FROM site_incidents WHERE id IN (
-         SELECT id FROM site_incidents WHERE closed_at IS NOT NULL AND closed_at < ?1 LIMIT ?2)`,
+      // The summary of an incident stays for reports, everything recorded about it goes with the raw results.
+      ...["incident_events", "incident_checks", "incident_journeys", "incident_notes"].map(
+        // Starts at the oldest incident that still has details, so kept summaries are not read every hour.
+        // The + keeps SQLite on that range instead of walking every closed incident.
+        (table) => `DELETE FROM ${table} WHERE rowid IN (
+         SELECT e.rowid FROM site_incidents i CROSS JOIN ${table} e ON e.incident_id = i.id
+         WHERE i.id >= (SELECT MIN(incident_id) FROM ${table}) AND +i.closed_at < ?1 LIMIT ?2)`,
+      ),
       `DELETE FROM notifications WHERE id IN (SELECT id FROM notifications WHERE created_at < ?1 LIMIT ?2)`,
       `DELETE FROM heartbeat_events WHERE id IN (
          SELECT id FROM heartbeat_events WHERE occurred_at < ?1 LIMIT ?2)`,
       `DELETE FROM discovery_runs WHERE id IN (SELECT id FROM discovery_runs WHERE started_at < ?1 LIMIT ?2)`,
       `DELETE FROM operational_warnings WHERE id IN (
          SELECT id FROM operational_warnings WHERE occurred_at < ?1 LIMIT ?2)`,
-      `DELETE FROM check_daily_stats WHERE (check_id, day) IN (
-         SELECT check_id, day FROM check_daily_stats WHERE day < substr(?1, 1, 10) LIMIT ?2)`,
       `DELETE FROM journey_evidence WHERE id IN (SELECT id FROM journey_evidence WHERE created_at < ?1 LIMIT ?2)`,
       // The activity log is kept for 90 days.
       `DELETE FROM audit_log WHERE id IN (
@@ -1402,10 +1498,20 @@ export class D1Repository {
          SELECT client FROM login_attempts WHERE window_started_at < ?1 LIMIT ?2)`,
       `DELETE FROM leases WHERE key IN (SELECT key FROM leases WHERE expires_at < ?1 LIMIT ?2)`,
     ];
+    const history = [
+      `DELETE FROM site_incidents WHERE id IN (SELECT id FROM site_incidents WHERE closed_at < ?1 LIMIT ?2)`,
+      `DELETE FROM check_daily_stats WHERE (check_id, day) IN (
+         SELECT d.check_id, d.day FROM http_checks c CROSS JOIN check_daily_stats d
+           ON d.check_id = c.id AND d.day < ?1 LIMIT ?2)`,
+    ];
+    const historyDay = historyStartFor(cutoff);
     let deleted = 0;
-    for (const statement of statements) {
+    for (const [statement, before] of [
+      ...statements.map((sql) => [sql, cutoff]),
+      ...history.map((sql) => [sql, historyDay]),
+    ]) {
       for (let batch = 0; batch < maxBatches; batch += 1) {
-        const result = await this.binding.prepare(statement).bind(cutoff, batchSize).run();
+        const result = await this.binding.prepare(statement).bind(before, batchSize).run();
         const changes = result.meta.changes ?? 0;
         deleted += changes;
         if (changes < batchSize) break;

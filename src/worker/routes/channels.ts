@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { channelWarningKind, type D1Repository } from "../db/repository";
-import { validateChannelInput, type ChannelTarget } from "../domain/alert-channels";
+import { MISSING_TARGET, validateChannelInput, type ChannelTarget } from "../domain/alert-channels";
 import { encryptionConfigured } from "../domain/config";
 import { alertRulesSchema, parseInput, parseRules } from "../domain/settings";
 import { encryptSecretJson, importEncryptionKey } from "../domain/crypto";
@@ -42,7 +42,7 @@ export function createChannelsRoutes() {
     let sealed: Awaited<ReturnType<typeof sealTarget>>;
     try {
       input = validateChannelInput(body);
-      if (!input.target) throw new Error("Enter the webhook URL");
+      if (!input.target) throw new Error(MISSING_TARGET[input.kind]);
       sealed = await sealTarget(context.env, input.target);
     } catch (error) {
       return context.json(invalid(error), 400);

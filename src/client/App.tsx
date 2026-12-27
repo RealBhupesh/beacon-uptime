@@ -19,6 +19,7 @@ const HeartbeatsPage = lazy(() =>
 const MaintenancePage = lazy(() =>
   import("./pages/MaintenancePage").then((module) => ({ default: module.MaintenancePage })),
 );
+const ReportsPage = lazy(() => import("./pages/ReportsPage").then((module) => ({ default: module.ReportsPage })));
 const StatusSettingsPage = lazy(() =>
   import("./pages/StatusSettingsPage").then((module) => ({ default: module.StatusSettingsPage })),
 );
@@ -62,9 +63,13 @@ function SessionRouter() {
   if (isUnauthorized(session.error)) {
     return (
       <LoginPage
-        onLogin={async (password, username) => {
-          await api("/api/auth/login", { method: "POST", body: JSON.stringify({ password, username: username || undefined }) });
-          await client.invalidateQueries({ queryKey: ["session"] });
+        onLogin={async (password, username, code) => {
+          const result = await api<{ codeRequired?: boolean }>("/api/auth/login", {
+            method: "POST",
+            body: JSON.stringify({ password, username: username || undefined, code }),
+          });
+          if (!result.codeRequired) await client.invalidateQueries({ queryKey: ["session"] });
+          return result;
         }}
       />
     );
@@ -91,6 +96,7 @@ function SessionRouter() {
             <Route path="/heartbeats" element={<HeartbeatsPage onLogout={logOut} />} />
             <Route path="/alerts" element={<AlertsPage onLogout={logOut} />} />
             <Route path="/maintenance" element={<MaintenancePage onLogout={logOut} />} />
+            <Route path="/reports" element={<ReportsPage onLogout={logOut} />} />
             <Route path="/status-page" element={<StatusSettingsPage onLogout={logOut} />} />
             <Route path="/settings" element={<SettingsPage onLogout={logOut} />} />
             <Route path="/monitors/:id" element={<MonitorDetailPage />} />

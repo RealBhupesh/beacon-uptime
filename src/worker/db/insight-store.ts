@@ -1,5 +1,6 @@
 import type { AlertEvent } from "../domain/alert-channels";
 import type { MaintenanceWindow } from "../domain/maintenance";
+import { retentionCutoff } from "../domain/retention";
 import { alertStatements, compactTime } from "./alert-queue";
 
 export interface DomainRow {
@@ -34,10 +35,11 @@ export class InsightStore {
 
   // Incidents
 
+  /** Incidents past the detail retention live on only as a line in reports and cannot be worked on. */
   getIncident(id: number) {
     return this.database
-      .prepare("SELECT i.id, i.site_id AS siteId, i.closed_at AS closedAt FROM site_incidents i WHERE i.id = ?1")
-      .bind(id)
+      .prepare("SELECT i.id, i.site_id AS siteId, i.closed_at AS closedAt FROM site_incidents i WHERE i.id = ?1 AND (i.closed_at IS NULL OR i.closed_at >= ?2)")
+      .bind(id, retentionCutoff().toISOString())
       .first<{ id: number; siteId: number; closedAt: string | null }>();
   }
 
@@ -107,9 +109,10 @@ export class InsightStore {
       checkId: number;
       samples: number;
       normalMs: number;
+      intervalMinutes: number;
     }>(
       `SELECT s.id AS siteId, s.name, s.primary_url AS url, s.slow_factor AS factor, s.slow_since AS slowSince,
-         c.id AS checkId, SUM(d.up) AS samples, 1.0 * SUM(d.latency_total_ms) / SUM(d.up) AS normalMs
+         s.check_interval_minutes AS intervalMinutes, c.id AS checkId, SUM(d.up) AS samples, 1.0 * SUM(d.latency_total_ms) / SUM(d.up) AS normalMs
        FROM sites s
        JOIN http_checks c ON c.site_id = s.id AND c.kind = 'primary' AND c.enabled = 1
        JOIN check_daily_stats d ON d.check_id = c.id AND d.day >= ?1 AND d.day < ?2
@@ -120,13 +123,16 @@ export class InsightStore {
     );
   }
 
-  async recentLatencies(checkId: number, since: string): Promise<number[]> {
+  /** One value per interval: the every-minute checks during an outage must not stand for hours of a quiet site. */
+  async recentLatencies(checkId: number, now: Date, intervalMinutes: number, window: { minutes: number; limit: number }): Promise<number[]> {
     const rows = await this.all<{ latency: number }>(
-      `SELECT latency_ms AS latency FROM http_check_results
+      `SELECT latency_ms AS latency, MAX(checked_at) AS at FROM http_check_results
        WHERE check_id = ?1 AND checked_at >= ?2 AND manual = 0 AND maintenance = 0 AND state IN ('healthy', 'degraded')
-       ORDER BY checked_at DESC LIMIT 15`,
+       GROUP BY CAST(strftime('%s', checked_at) AS INTEGER) / CAST(60 * ?3 AS INTEGER) ORDER BY at DESC LIMIT ?4`,
       checkId,
-      since,
+      new Date(now.getTime() - window.minutes * 60_000).toISOString(),
+      intervalMinutes,
+      window.limit,
     );
     return rows.map((row) => row.latency);
   }
@@ -263,7 +269,10 @@ export class InsightStore {
 
   async setPublishedSites(siteIds: number[]): Promise<void> {
     await this.database
-      .prepare("UPDATE sites SET status_visible = id IN (SELECT value FROM json_each(?1))")
+      .prepare(
+        `UPDATE sites SET status_visible = id IN (SELECT value FROM json_each(?1)),
+           status_key = COALESCE(status_key, lower(hex(randomblob(8))))`,
+      )
       .bind(JSON.stringify(siteIds))
       .run();
   }
@@ -272,7 +281,7 @@ export class InsightStore {
   async published(now: Date, windows: MaintenanceWindow[]) {
     const since = new Date(now.getTime() - 14 * 24 * 60 * 60_000).toISOString();
     const [siteRows, dailyRows, incidentRows, noteRows] = await this.database.batch<Record<string, unknown>>([
-      this.database.prepare("SELECT id, name, current_status AS status FROM sites WHERE status_visible = 1 AND enabled = 1 ORDER BY name"),
+      this.database.prepare("SELECT id, name, current_status AS status, status_key AS key FROM sites WHERE status_visible = 1 AND enabled = 1 ORDER BY name"),
       this.database
         .prepare(
           `SELECT c.site_id AS siteId, d.day, SUM(d.total) AS total, SUM(d.up) AS up
@@ -297,7 +306,7 @@ export class InsightStore {
         )
         .bind(since),
     ]);
-    const visible = siteRows.results.map((row) => ({ id: Number(row.id), name: String(row.name), status: String(row.status) }));
+    const visible = siteRows.results.map((row) => ({ id: Number(row.id), name: String(row.name), status: String(row.status), key: row.key as string | null }));
     return {
       sites: visible,
       windows: windows.filter((window) => window.enabled && window.announce && visible.some((site) => window.allSites || window.siteIds.includes(site.id))),

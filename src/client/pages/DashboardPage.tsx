@@ -1,11 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BellRing, Clock3, Gauge, Plus, Radio, ShieldCheck, TriangleAlert } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { formatDistanceToNow } from "date-fns";
 import { useState } from "react";
 import { api, type DashboardData, type SiteInput } from "../lib/api";
 import { formatUptime } from "../lib/format";
+import { filterSites, intervalLabel, readFilter, siteLabels, writeFilter } from "../lib/site-filter";
+import { DashboardFilters } from "../components/DashboardFilters";
 import { SiteDialog } from "../components/SiteDialog";
+import { SiteLabels } from "../components/SiteLabels";
 import { Sparkline } from "../components/Sparkline";
 import { StatusPill } from "../components/StatusPill";
 import { WorkspaceHeader } from "../components/WorkspaceHeader";
@@ -35,7 +38,7 @@ function systemProblems(system: DashboardData["system"]) {
   if (!system.emailConfigured && system.alertChannels === 0) {
     problems.push({
       title: "Alerts are off",
-      detail: "Add Slack, Discord or a webhook on the Alerts page, or set RESEND_API_KEY, ALERT_EMAIL and ALERT_FROM on the Worker for email.",
+      detail: "Add a channel such as Slack, Teams or Telegram on the Alerts page, or set RESEND_API_KEY, ALERT_EMAIL and ALERT_FROM on the Worker for email.",
     });
   }
   return problems;
@@ -44,6 +47,8 @@ function systemProblems(system: DashboardData["system"]) {
 export function DashboardPage({ onLogout }: DashboardPageProps) {
   const queryClient = useQueryClient();
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [params, setParams] = useSearchParams();
+  const filter = readFilter(params);
   const dashboard = useQuery({
     queryKey: ["dashboard"],
     queryFn: () => api<DashboardData>("/api/dashboard"),
@@ -69,6 +74,9 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
   const data = dashboard.data;
   const limit = data?.summary.limit ?? 10;
   const full = (data?.sites.length ?? 0) >= limit;
+  const sites = data?.sites ?? [];
+  const shown = filterSites(sites, filter);
+  const everyMinute = sites.every((site) => (site.check_interval_minutes ?? 1) === 1);
   const problems = data ? systemProblems(data.system) : [];
   const actionError = toggleSite.error ?? testAlert.error;
   const openDialog = () => {
@@ -81,7 +89,7 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
       <WorkspaceHeader onLogout={onLogout}>
           {data && (
             <span className={`live-indicator ${data.system.schedulerHealthy ? "" : "live-stalled"}`}>
-              <i /> {data.system.schedulerHealthy ? "Checking every minute" : "Checks not running"}
+              <i /> {data.system.schedulerHealthy ? (everyMinute ? "Checking every minute" : "Checks running") : "Checks not running"}
             </span>
           )}
           <button className="icon-button" onClick={() => testAlert.mutate()} disabled={testAlert.isPending} aria-label="Send a test alert" title="Send a test alert"><BellRing size={17} /></button>
@@ -131,8 +139,17 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
             </div>
           )}
 
+          {sites.length > 0 && <DashboardFilters sites={sites} shown={shown} filter={filter} onChange={(next) => setParams(writeFilter(next), { replace: true })} />}
+          {sites.length > 0 && shown.length === 0 && (
+            <div className="empty-state">
+              <h3>No sites match</h3>
+              <p>None of your sites fit this search and these filters.</p>
+              <Link className="button button-secondary" to="/" replace>Show all sites</Link>
+            </div>
+          )}
+
           <div className="monitor-grid">
-            {data?.sites.map((site) => (
+            {shown.map((site) => (
               <article className={`monitor-card ${site.enabled && site.current_status === "down" ? "monitor-down" : ""}`} key={site.id}>
                 <div className="monitor-card-head">
                   <StatusPill status={site.current_status} enabled={Boolean(site.enabled)} maintenance={Boolean(site.maintenance_until)} />
@@ -146,9 +163,10 @@ export function DashboardPage({ onLogout }: DashboardPageProps) {
                     aria-label={`Monitor ${site.name}`}
                   ><span /></button>
                 </div>
-                <Link to={`/monitors/${site.id}`} className="monitor-main">
-                  <p className="monitor-host">{new URL(site.primary_url).hostname} · {site.check_count} {site.check_count === 1 ? "check" : "checks"}</p>
+                <Link to={`/monitors/${site.id}`} state={{ dashboard: params.toString() }} className="monitor-main">
+                  <p className="monitor-host">{new URL(site.primary_url).hostname} · {site.check_count} {site.check_count === 1 ? "check" : "checks"}{(site.check_interval_minutes ?? 1) > 1 && `, ${intervalLabel(site.check_interval_minutes)}`}</p>
                   <h3>{site.name}</h3>
+                  <SiteLabels labels={siteLabels(site.labels_json)} />
                   <Sparkline values={site.recent_latency} status={site.enabled ? site.current_status : "unknown"} />
                   <div className="monitor-stats">
                     <span><small>30-day uptime</small><strong>{site.uptime30d === null ? "—" : `${formatUptime(site.uptime30d)}%`}</strong></span>
