@@ -271,6 +271,7 @@ a.button { text-decoration: none; }.icon-button:disabled { opacity: .5; cursor: 
 label.option { display: flex; align-items: center; gap: 9px; font-weight: 400; cursor: pointer; }
 .option input { width: 17px; min-height: 17px; flex: none; margin: 0; accent-color: var(--primary); }
 .option-list { display: grid; gap: 10px; margin: 0; padding: 14px; border: 1px solid var(--hairline); border-radius: 9px; min-width: 0; }.option-list legend { padding: 0 5px; color: var(--ink-secondary); font-size: 13px; font-weight: 500; }
+.channel-field { display: grid; gap: 6px; min-width: 0; }.channel-field .panel-copy { overflow-wrap: anywhere; }
 .rules-line { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 11px; }
 .rules-form { display: grid; grid-column: 1 / -1; gap: 13px; padding-top: 13px; border-top: 1px solid var(--hairline); }
 .saved-actions select { width: auto; min-height: 32px; padding: 3px 8px; font-size: 12px; }

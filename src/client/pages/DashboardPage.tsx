@@ -35,7 +35,7 @@ function systemProblems(system: DashboardData["system"]) {
   if (!system.emailConfigured && system.alertChannels === 0) {
     problems.push({
       title: "Alerts are off",
-      detail: "Add Slack, Discord or a webhook on the Alerts page, or set RESEND_API_KEY, ALERT_EMAIL and ALERT_FROM on the Worker for email.",
+      detail: "Add a channel such as Slack, Teams or Telegram on the Alerts page, or set RESEND_API_KEY, ALERT_EMAIL and ALERT_FROM on the Worker for email.",
     });
   }
   return problems;

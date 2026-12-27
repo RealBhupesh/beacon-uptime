@@ -3,7 +3,7 @@ import { MaintenanceStore } from "../db/maintenance-store";
 import { D1Repository } from "../db/repository";
 import { SettingsStore } from "../db/settings-store";
 import { InsightStore } from "../db/insight-store";
-import { validateChannelInput, type ChannelTarget } from "../domain/alert-channels";
+import { targetInput, validateChannelInput, type AlertChannelKind, type ChannelTarget } from "../domain/alert-channels";
 import { validateApiCheckInput, type ApiAuth } from "../domain/api-checks";
 import { encryptionConfigured } from "../domain/config";
 import { decryptSecretJson, encryptSecretJson, importEncryptionKey, type SecretEnvelope } from "../domain/crypto";
@@ -322,8 +322,8 @@ export async function importBackup(env: Env, input: z.output<typeof importSchema
   for (const [index, raw] of backup.channels.entries()) {
     await attempt(raw.name, async () => {
       const target = secrets.channels[index];
-      if (!target) throw new Error("its webhook URL is not in the backup. Add it again on the Alerts page");
-      const channel = validateChannelInput({ kind: raw.kind, name: raw.name, url: target.url, secret: target.secret ?? undefined });
+      if (!target) throw new Error("its address or key is not in the backup. Add it again on the Alerts page");
+      const channel = validateChannelInput({ kind: raw.kind, name: raw.name, ...targetInput(raw.kind as AlertChannelKind, target) });
       const rulesJson = JSON.stringify(localRules(raw.rules));
       const row = await repository.createAlertChannel({
         kind: channel.kind,

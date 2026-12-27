@@ -1,9 +1,10 @@
-import { and, asc, desc, eq, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { alertStatements, compactTime } from "./alert-queue";
 import { LimitError } from "../domain/errors";
 import { maintenanceEnd } from "../domain/maintenance";
 import type { HeartbeatTransition } from "../domain/heartbeats";
+import { overtakenBy, pageSubject } from "../domain/pagerduty";
 import { MaintenanceStore } from "./maintenance-store";
 import {
   alertChannels,
@@ -1169,6 +1170,27 @@ export class D1Repository {
       )
       .bind(channelId)
       .run();
+  }
+
+  /**
+   * Whether a newer alert on the same channel already says the opposite. Retries are independent, so
+   * an outage could otherwise reach PagerDuty after its recovery and stay open there for good.
+   */
+  async isOvertaken(alert: typeof notifications.$inferSelect, subject: string): Promise<boolean> {
+    const kinds = overtakenBy(alert.kind).filter((kind) => kind !== "test");
+    if (kinds.length === 0 || alert.channelId === null) return false;
+    const newer = await this.db
+      .select()
+      .from(notifications)
+      .where(
+        and(
+          eq(notifications.channelId, alert.channelId),
+          gt(notifications.id, alert.id),
+          sql`${notifications.siteId} IS ${alert.siteId}`,
+          inArray(notifications.kind, kinds),
+        ),
+      );
+    return newer.some((other) => pageSubject(other) === subject);
   }
 
   async updateNotification(id: number, input: Partial<typeof notifications.$inferInsert>) {
