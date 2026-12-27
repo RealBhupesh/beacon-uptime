@@ -65,7 +65,7 @@ export function PortsTab({ siteId, checks }: { siteId: number; checks: Check[] }
       <section className="builder-panel" ref={formElement}>
         <p className="eyebrow">{editing ? "Edit port check" : "TCP connection"}</p>
         <h2>{editing ? editing.name : "Watch a port."}</h2>
-        <p className="panel-copy">For mail, databases, SSH and other services that do not speak HTTP. Beacon connects every minute, sends nothing and disconnects.</p>
+        <p className="panel-copy">For mail, databases, SSH and other services that do not speak HTTP. Beacon connects as often as the site is checked, sends nothing and disconnects.</p>
         <form className="builder-form" onSubmit={submit}>
           <label>Check name<input value={form.name} onChange={(event) => change({ name: event.target.value })} required maxLength={80} placeholder="Mail server" /></label>
           <div className="form-split port-address">
