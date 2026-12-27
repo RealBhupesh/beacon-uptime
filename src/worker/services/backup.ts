@@ -135,6 +135,8 @@ export async function exportBackup(env: Env, passphrase?: string) {
       domainMonitoring: site.domainMonitoring,
       dnsAddresses: site.dnsAddresses,
       regions: parseRegions(site.regionsJson),
+      labels: parse(site.labelsJson),
+      checkIntervalMinutes: site.checkIntervalMinutes,
       statusVisible: site.statusVisible,
       checks: exportedChecks,
       journeys: exportedJourneys,

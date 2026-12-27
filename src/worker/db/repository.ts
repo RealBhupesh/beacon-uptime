@@ -317,6 +317,8 @@ export class D1Repository {
     domainMonitoring?: boolean;
     dnsAddresses?: boolean;
     regions?: string[];
+    labels?: string[];
+    checkIntervalMinutes?: number;
   }) {
     const now = new Date().toISOString();
     const existing = await this.db.select({ count: sql<number>`count(*)` }).from(sites).get();
@@ -333,6 +335,8 @@ export class D1Repository {
         domainMonitoring: input.domainMonitoring,
         dnsAddresses: input.dnsAddresses,
         regionsJson: input.regions && JSON.stringify(input.regions),
+        labelsJson: input.labels && JSON.stringify(input.labels),
+        checkIntervalMinutes: input.checkIntervalMinutes,
         createdAt: now,
         updatedAt: now,
       })
@@ -372,12 +376,37 @@ export class D1Repository {
         .set({ url: input.primaryUrl, name: input.name, updatedAt: new Date().toISOString() })
         .where(and(eq(httpChecks.siteId, id), eq(httpChecks.kind, "primary")));
     }
+    if (input.enabled && !previous.enabled) {
+      // A check changed since its last run is due at once, see listDueHttpChecks.
+      await this.db.update(httpChecks).set({ updatedAt: new Date().toISOString() }).where(eq(httpChecks.siteId, id));
+    }
     const rows = await this.db
       .update(sites)
       .set({ ...input, updatedAt: new Date().toISOString() })
       .where(eq(sites.id, id))
       .returning();
     return rows[0];
+  }
+
+  /** Pauses or resumes all of the sites, or none if one is missing. Returns those that changed. */
+  async setSitesEnabled(ids: number[], enabled: boolean): Promise<{ id: number; name: string }[] | null> {
+    const now = new Date().toISOString();
+    const list = JSON.stringify([...new Set(ids)]);
+    const chosen = "SELECT value FROM json_each(?1)";
+    const allExist = `(SELECT COUNT(*) FROM sites WHERE id IN (${chosen})) = json_array_length(?1)`;
+    const [present, , changed] = await this.binding.batch<Record<string, unknown>>([
+      this.binding.prepare(`SELECT ${allExist} AS present`).bind(list),
+      this.binding
+        .prepare(
+          `UPDATE http_checks SET updated_at = ?2 WHERE ?3 = 1 AND ${allExist}
+             AND site_id IN (SELECT id FROM sites WHERE enabled = 0 AND id IN (${chosen}))`,
+        )
+        .bind(list, now, enabled ? 1 : 0),
+      this.binding
+        .prepare(`UPDATE sites SET enabled = ?3, updated_at = ?2 WHERE enabled <> ?3 AND id IN (${chosen}) AND ${allExist} RETURNING id, name`)
+        .bind(list, now, enabled ? 1 : 0),
+    ]);
+    return present.results[0].present ? (changed.results as { id: number; name: string }[]) : null;
   }
 
   async deleteSite(id: number): Promise<void> {
@@ -396,9 +425,30 @@ export class D1Repository {
       .leftJoin(httpCheckSecrets, eq(httpCheckSecrets.checkId, httpChecks.id));
   }
 
-  async listDueHttpChecks(limit = MAX_ENABLED_CHECKS) {
+  /**
+   * Each check has fixed minutes on the clock, shifted by its id so that checks do not all fall on
+   * the same one. It is due when it has not run since the latest of those minutes, so a late or
+   * skipped cron run delays a check by that much and never by a whole interval. Whatever is failing,
+   * or was edited or resumed since its last run, is due every minute.
+   */
+  async listDueHttpChecks(limit = MAX_ENABLED_CHECKS, now = new Date()) {
+    const minute = Math.floor(now.getTime() / 60_000);
     return this.dueChecks()
-      .where(and(eq(httpChecks.enabled, true), eq(sites.enabled, true)))
+      .where(
+        and(
+          eq(httpChecks.enabled, true),
+          eq(sites.enabled, true),
+          or(
+            eq(sites.checkIntervalMinutes, 1),
+            eq(sites.currentStatus, "down"),
+            eq(httpChecks.currentStatus, "down"),
+            isNull(httpChecks.lastCheckedAt),
+            sql`${httpChecks.lastCheckedAt} < ${httpChecks.updatedAt}`,
+            sql`CAST(strftime('%s', ${httpChecks.lastCheckedAt}) AS INTEGER) / 60
+              < ${minute} - (${minute} + ${httpChecks.id}) % ${sites.checkIntervalMinutes}`,
+          ),
+        ),
+      )
       .orderBy(asc(httpChecks.lastCheckedAt), asc(httpChecks.id))
       .limit(limit);
   }
@@ -494,6 +544,19 @@ export class D1Repository {
     return this.db.select().from(httpCheckSecrets).where(eq(httpCheckSecrets.checkId, checkId)).get();
   }
 
+  /**
+   * Daily statistics count minutes, not checks: a failing site is checked every minute and a healthy
+   * one perhaps every 15, so counting checks would make a short outage look 15 times longer. A
+   * success stands for the time since the previous check, at most one interval. A failure stands for
+   * its own minute, because the check before it passed or was itself a minute ago.
+   */
+  private representedMinutes(checkId: number, checkedAt: string) {
+    return sql<number>`(SELECT CASE
+        WHEN c.last_checked_at IS NULL OR c.last_checked_at < c.updated_at THEN 1
+        ELSE MAX(1, MIN(s.check_interval_minutes, CAST(ROUND((julianday(${checkedAt}) - julianday(c.last_checked_at)) * 1440) AS INTEGER)))
+      END FROM http_checks c JOIN sites s ON s.id = c.site_id WHERE c.id = ${checkId})`;
+  }
+
   async recordHttpCheckResult(input: typeof httpCheckResults.$inferInsert): Promise<boolean> {
     const inserted = await this.db
       .insert(httpCheckResults)
@@ -525,25 +588,27 @@ export class D1Repository {
       const up = input.state === "healthy" || input.state === "degraded" ? 1 : 0;
       // Only successful responses describe how fast a site is; a timeout would drown them out.
       const latency = up ? input.latencyMs : 0;
+      const minutes = up ? this.representedMinutes(input.checkId, input.checkedAt) : sql<number>`1`;
       await this.db.batch([
-        updateCheck,
+        // Before the check is updated, because the weight depends on its previous run.
         this.db
           .insert(checkDailyStats)
           .values({
             checkId: input.checkId,
             day: input.checkedAt.slice(0, 10),
-            total: 1,
-            up,
-            latencyTotalMs: latency,
+            total: minutes,
+            up: sql`${minutes} * ${up}`,
+            latencyTotalMs: sql`${minutes} * ${latency}`,
           })
           .onConflictDoUpdate({
             target: [checkDailyStats.checkId, checkDailyStats.day],
             set: {
-              total: sql`${checkDailyStats.total} + 1`,
-              up: sql`${checkDailyStats.up} + ${up}`,
-              latencyTotalMs: sql`${checkDailyStats.latencyTotalMs} + ${latency}`,
+              total: sql`${checkDailyStats.total} + excluded.total`,
+              up: sql`${checkDailyStats.up} + excluded.up`,
+              latencyTotalMs: sql`${checkDailyStats.latencyTotalMs} + excluded.latency_total_ms`,
             },
           }),
+        updateCheck,
       ]);
     }
     return true;

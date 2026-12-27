@@ -1,7 +1,7 @@
 import { InsightStore } from "../db/insight-store";
 import { MaintenanceStore } from "../db/maintenance-store";
 import { SettingsStore } from "../db/settings-store";
-import { judgeSlowdown, median } from "../domain/slowdown";
+import { judgeSlowdown, median, recentWindow } from "../domain/slowdown";
 import { roughDuration, summaryDue, summaryText } from "../domain/summary";
 import { DomainWatcher } from "./domain-watcher";
 
@@ -41,9 +41,8 @@ export async function detectSlowdowns(database: D1Database, now: Date): Promise<
   const store = new InsightStore(database);
   await store.clearIneligibleSlowSites();
   const quieted = await new MaintenanceStore(database).siteIdsAt(now);
-  const since = new Date(now.getTime() - 30 * 60_000).toISOString();
   await each("slowdowns", (await store.slowCandidates(now)).filter((site) => !quieted.has(site.siteId)), async (site) => {
-    const recent = await store.recentLatencies(site.checkId, since);
+    const recent = await store.recentLatencies(site.checkId, now, site.intervalMinutes, recentWindow(site.intervalMinutes));
     const slow = judgeSlowdown({ ...site, recent, slow: site.slowSince !== null });
     if (slow === null) return;
     const current = Math.round(median(recent));

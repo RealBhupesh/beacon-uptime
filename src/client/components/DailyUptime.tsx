@@ -17,7 +17,7 @@ export function DailyBars({ daily }: { daily: SiteDetailData["daily"] }) {
     return {
       day,
       state: uptime === null ? "none" : uptime === 100 ? "full" : uptime >= 99 ? "partial" : "outage",
-      title: uptime === null ? `${label}: no data` : `${label}: ${formatUptime(uptime)}% of ${entry!.total} checks passed`,
+      title: uptime === null ? `${label}: no data` : `${label}: ${formatUptime(uptime)}% up`,
     };
   });
   return (

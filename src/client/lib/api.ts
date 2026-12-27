@@ -15,6 +15,8 @@ export interface SiteSummary {
   recent_latency: number[];
   slow_since?: string | null;
   maintenance_until?: string | null;
+  labels_json?: string;
+  check_interval_minutes?: number;
 }
 
 export interface DashboardData {
@@ -159,6 +161,8 @@ export interface SiteInput {
   domainMonitoring?: boolean;
   dnsAddresses?: boolean;
   regions?: string[];
+  labels?: string[];
+  checkIntervalMinutes?: number;
 }
 
 export interface SiteDetailData {
@@ -178,6 +182,8 @@ export interface SiteDetailData {
     domainMonitoring?: boolean;
     dnsAddresses?: boolean;
     regionsJson?: string;
+    labelsJson?: string;
+    checkIntervalMinutes?: number;
   };
   maintenanceUntil?: string | null;
   domain?: {
