@@ -178,7 +178,7 @@ export interface SiteDetailData {
   checks: Array<{
     id: number;
     siteId: number;
-    kind: "primary" | "discovered" | "manual";
+    kind: "primary" | "discovered" | "manual" | "port";
     name: string;
     url: string;
     method: string;

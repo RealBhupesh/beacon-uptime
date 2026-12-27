@@ -98,7 +98,7 @@ export const httpChecks = sqliteTable(
   {
     id: integer("id").primaryKey({ autoIncrement: true }),
     siteId: integer("site_id").notNull().references(() => sites.id, { onDelete: "cascade" }),
-    kind: text("kind", { enum: ["primary", "discovered", "manual"] }).notNull(),
+    kind: text("kind", { enum: ["primary", "discovered", "manual", "port"] }).notNull(),
     name: text("name").notNull(),
     url: text("url").notNull(),
     method: text("method").notNull().default("GET"),

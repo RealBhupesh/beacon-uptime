@@ -11,6 +11,7 @@ import { LimitError } from "../domain/errors";
 import { createHeartbeatToken, validateHeartbeatInput } from "../domain/heartbeats";
 import { validateJourneyInput, type JourneyInput } from "../domain/journeys";
 import { maintenanceSchema } from "../domain/maintenance";
+import { validateStoredPortCheck } from "../domain/port-checks";
 import { parseRegions } from "../domain/regions";
 import { alertRulesSchema, alertSettingsSchema, InputError, parseInput, parseRules, statusPageSchema, type AlertRules } from "../domain/settings";
 import { validateSiteInput, type SiteInput } from "../domain/validation";
@@ -228,6 +229,18 @@ export async function importBackup(env: Env, input: z.output<typeof importSchema
 
       for (const [index, entry] of (Array.isArray(raw.checks) ? raw.checks : []).entries()) {
         await attempt(entry?.name, async () => {
+          if (entry.kind === "port") {
+            await repository.createHttpCheck({
+              ...validateStoredPortCheck(entry),
+              siteId: row.id,
+              kind: "port",
+              enabled: entry.enabled !== false,
+              createdAt: row.createdAt,
+              updatedAt: row.createdAt,
+            });
+            created.checks += 1;
+            return;
+          }
           const credentials = secrets.checks[`${siteIndex}.${index}`];
           const check = validateApiCheckInput({ ...entry, ...credentials, sandboxConfirmed: true });
           const missing = entry.hasCredentials === true && !credentials;

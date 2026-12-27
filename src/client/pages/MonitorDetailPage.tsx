@@ -8,6 +8,7 @@ import {
   Gauge,
   Pause,
   Play,
+  Plug,
   Settings,
   ShieldAlert,
   Trash2,
@@ -28,15 +29,17 @@ import { EvidenceDialog } from "../components/EvidenceDialog";
 import { IncidentsTab } from "../components/IncidentsTab";
 import { JourneysTab } from "../components/JourneysTab";
 import { LatencyChart } from "../components/LatencyChart";
+import { PortsTab } from "../components/PortsTab";
 import { SiteSettingsTab } from "../components/SiteSettingsTab";
 import { StatusPill } from "../components/StatusPill";
 
-type Tab = "overview" | "endpoints" | "api" | "journeys" | "incidents" | "settings";
+type Tab = "overview" | "endpoints" | "api" | "ports" | "journeys" | "incidents" | "settings";
 
 const tabs: Array<{ id: Tab; label: string; icon: typeof Activity }> = [
   { id: "overview", label: "Overview", icon: Activity },
   { id: "endpoints", label: "Endpoints", icon: Compass },
   { id: "api", label: "API Tests", icon: Braces },
+  { id: "ports", label: "Ports", icon: Plug },
   { id: "journeys", label: "Journeys", icon: Footprints },
   { id: "incidents", label: "Incidents", icon: ShieldAlert },
   { id: "settings", label: "Settings", icon: Settings },
@@ -188,6 +191,7 @@ export function MonitorDetailPage() {
           )}
           {activeTab === "endpoints" && <EndpointTab siteId={site.id} checks={checks} candidates={discoveryCandidates} />}
           {activeTab === "api" && <ApiTestsTab siteId={site.id} checks={checks} />}
+          {activeTab === "ports" && <PortsTab siteId={site.id} checks={checks} />}
           {activeTab === "journeys" && <JourneysTab siteId={site.id} journeys={journeys} sandboxHosts={parseSandboxHosts(site.sandboxHostsJson)} />}
           {activeTab === "incidents" && <IncidentsTab incidents={incidents} />}
           {activeTab === "settings" && <SiteSettingsTab site={site} />}

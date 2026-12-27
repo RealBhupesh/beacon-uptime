@@ -35,11 +35,11 @@ export function EvidenceDialog({ siteId, resultId, onClose }: { siteId: number; 
           <div className="status-row"><StatusPill status={data.state} /><span>{format(new Date(data.checkedAt), "PPP HH:mm:ss")}</span></div>
           <code>{data.method} {data.url}</code>
           <p>{data.message}</p>
-          <p>HTTP {data.statusCode ?? "—"} · {data.latencyMs} ms</p>
+          <p>{data.method === "TCP" ? "" : `HTTP ${data.statusCode ?? "—"} · `}{data.latencyMs} ms</p>
           {assertions.length > 0 && <ul>{assertions.map((assertion, index) => <li key={index} className={assertion.passed ? "passed" : "failed"}>{assertion.passed ? "Passed" : "Failed"}: {assertion.message}</li>)}</ul>}
           {data.excerpt
             ? <><strong>Start of the response</strong><pre tabIndex={0}>{data.excerpt}</pre><p>Credentials and secret-looking fields are removed.</p></>
-            : <p>The response is only kept when a check does not pass.</p>}
+            : <p>{data.method === "TCP" ? "No greeting was recorded." : "The response is only kept when a check does not pass."}</p>}
         </div>
       )}
     </dialog>

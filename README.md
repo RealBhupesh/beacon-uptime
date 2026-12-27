@@ -6,6 +6,7 @@ A private uptime monitor for you and your team, built for Cloudflare. Beacon mon
 
 - Safe endpoint discovery from HTML, sitemaps, robots.txt, and OpenAPI documents
 - GET/HEAD checks plus sandbox-confirmed mutating API requests with encrypted credentials
+- TCP port checks for mail, databases, SSH and other services, with optional TLS and expected greeting
 - Guided sandbox browser journeys through Cloudflare Browser Rendering
 - HTTP assertions, latency, grouped incidents, and TLS expiry checks
 - Incident and recovery alerts by email, Slack, Discord or webhook within the same minute, retried separately per destination
@@ -103,6 +104,16 @@ Add up to five Slack, Discord or webhook destinations on the **Alerts** page. Th
 
 Webhooks receive a JSON `POST` with `id`, `kind` (`down`, `recovery`, `reminder`, `slow`, `certificate`, `domain`, `dns`, `summary` or `test`), `name`, `url`, `message` and `occurredAt`. Answer with any 2xx status; 429, 5xx and timeouts are retried. A retry can repeat an alert, so use `id` to ignore duplicates. With a signing secret, compare `x-beacon-signature` with `sha256=` plus the hex HMAC-SHA256 of `<x-beacon-timestamp>.<raw body>`, and reject old timestamps.
 
+### Port checks
+
+Open a site's **Ports** tab to watch a `host:port` that does not speak HTTP. Beacon opens a connection, sends nothing and closes it again. It can use TLS from the start, and can require the server's greeting to contain some text, such as `220` for mail or `SSH-` for SSH. Port checks count toward the site's status, incidents, uptime, alerts and maintenance like every other check, and toward the limit of enabled checks.
+
+- Cloudflare blocks port 25 and connections to its own addresses. Use 465 or 587 for mail, and a host name that is not behind Cloudflare's proxy.
+- With TLS the certificate must be valid for the host. STARTTLS is not negotiated: check such ports without TLS.
+- Workers report a closed port, an unknown host and a refused certificate with the same error, so the message cannot tell them apart.
+- Connecting and reading the greeting share a 10 second limit, and at most 8 KB is read. A server that has greeted and then stays quiet for two seconds is judged on what it sent.
+- Some servers log connections that never sign in. MySQL can block a host after repeated ones: raise `max_connect_errors` or check another port.
+
 ### Heartbeats
 
 Create a heartbeat on the **Heartbeats** page and request its address after each successful run:
@@ -144,11 +155,11 @@ Export under **Settings** with a passphrase, deploy the new Worker, then import 
 ## Operations
 
 - **Limits:** 10 sites, 110 enabled checks, 20 heartbeats, 5 alert channels, 50 maintenance windows, 20 team members and 20 API keys. Use the Workers Paid plan for more than a handful of checks: the Free plan's per-invocation CPU and D1 query limits are easy to exceed, and one-minute checks write about 1,440 results per check per day.
-- **Alerts:** a failing scheduled GET, HEAD or OPTIONS check is repeated after two seconds; mutating checks are never repeated. Undelivered alerts are retried up to 10 times, then shown on the dashboard.
+- **Alerts:** a failing scheduled GET, HEAD, OPTIONS or port check is repeated after two seconds; mutating checks are never repeated. Undelivered alerts are retried up to 10 times, then shown on the dashboard.
 - **Maintenance:** checks keep running and are listed, but do not count. If a site is still down when the window ends, the next check opens an incident. Heartbeats are not covered; pause them instead.
 - **Quiet hours:** alerts wait until quiet hours end. A site that recovered meanwhile sends only its recovery.
 - **Slowdowns:** compare the last minutes of a site's main check with its own average, and need about half a day of history first.
-- **Regions:** only a failing GET, HEAD or OPTIONS check is repeated elsewhere. If any chosen region reaches the site it counts as degraded, not down. Cloudflare treats the region as a strong hint, not a guarantee.
+- **Regions:** only a failing GET, HEAD, OPTIONS or port check is repeated elsewhere. If any chosen region reaches the site it counts as degraded, not down. Cloudflare treats the region as a strong hint, not a guarantee.
 - **Domains:** expiry comes from the public registry (RDAP), which some endings such as `.io` do not offer. DNS records come from Cloudflare's public resolver, which therefore sees the monitored host names. A change is reported once it has been seen twice.
 - **Evidence:** saved credentials and secret-looking fields are removed from responses, and typed secrets are covered in screenshots. Pages can still show other private data to signed-in users. The five latest screenshots per journey are kept.
 - **TLS expiry:** read over a separate TLS 1.2 connection. Workers cannot open such connections to hosts behind Cloudflare, and TLS 1.3-only servers encrypt their certificate, so those sites show the expiry as not available. Uptime checks are unaffected.
@@ -171,4 +182,4 @@ The same steps run in GitHub Actions. Integration tests apply the real migration
 
 ## Security notes
 
-Beacon rejects localhost and literal private-network URLs, strips URL credentials, follows only bounded same-origin discovery redirects, and limits response inspection to 1 MB. API and journey credentials and webhook URLs are encrypted with `ENCRYPTION_KEY` before entering D1. Only sandbox-confirmed mutating checks and sandbox-host browser journeys are accepted. Sessions use `SameSite=Strict`, HTTP-only cookies, signed expiry data, and same-origin mutation checks. Failed logins are limited to 10 per client address in 15 minutes. Credentials are never forwarded when a check is redirected to another origin, and must be entered again when a test is moved to one. Team passwords are stored as salted PBKDF2 hashes and API keys as SHA-256 hashes. View-only accounts are refused every change by the Worker, not just by the interface, and do not see heartbeat addresses. Backup credentials are encrypted with AES-GCM under a key derived from the passphrase, so choose a long one. Heartbeat addresses are public by design: they contain a random 192-bit token and can only record a ping.
+Beacon rejects localhost and literal private-network URLs and port check hosts, strips URL credentials, follows only bounded same-origin discovery redirects, and limits response inspection to 1 MB. API and journey credentials and webhook URLs are encrypted with `ENCRYPTION_KEY` before entering D1. Only sandbox-confirmed mutating checks and sandbox-host browser journeys are accepted. Sessions use `SameSite=Strict`, HTTP-only cookies, signed expiry data, and same-origin mutation checks. Failed logins are limited to 10 per client address in 15 minutes. Credentials are never forwarded when a check is redirected to another origin, and must be entered again when a test is moved to one. Team passwords are stored as salted PBKDF2 hashes and API keys as SHA-256 hashes. View-only accounts are refused every change by the Worker, not just by the interface, and do not see heartbeat addresses. Backup credentials are encrypted with AES-GCM under a key derived from the passphrase, so choose a long one. Heartbeat addresses are public by design: they contain a random 192-bit token and can only record a ping.

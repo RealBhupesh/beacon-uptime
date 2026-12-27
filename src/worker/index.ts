@@ -18,6 +18,7 @@ import { InputError, parseInput } from "./domain/settings";
 import { createAccessRoutes } from "./routes/access";
 import { createChannelsRoutes } from "./routes/channels";
 import { createChecksRoutes } from "./routes/checks";
+import { createPortsRoutes } from "./routes/ports";
 import { createHeartbeatsRoutes, createPingRoutes } from "./routes/heartbeats";
 import { createJourneysRoutes } from "./routes/journeys";
 import { createIncidentsRoutes, createMaintenanceRoutes, createSettingsRoutes } from "./routes/operations";
@@ -253,6 +254,7 @@ app.post("/api/auth/password", async (context) => {
 
 app.route("/api/sites", createSitesRoutes());
 app.route("/api/sites/:siteId/checks", createChecksRoutes());
+app.route("/api/sites/:siteId/ports", createPortsRoutes());
 app.route("/api/sites/:siteId/journeys", createJourneysRoutes());
 app.route("/api/channels", createChannelsRoutes());
 app.route("/api/heartbeats", createHeartbeatsRoutes());

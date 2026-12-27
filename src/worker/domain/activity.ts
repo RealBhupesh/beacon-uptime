@@ -1,6 +1,7 @@
 const RESOURCES: Record<string, { table: string; label: string }> = {
   sites: { table: "sites", label: "site" },
   checks: { table: "http_checks", label: "check" },
+  ports: { table: "http_checks", label: "port check" },
   journeys: { table: "journeys", label: "journey" },
   channels: { table: "alert_channels", label: "alert channel" },
   heartbeats: { table: "heartbeats", label: "heartbeat" },
