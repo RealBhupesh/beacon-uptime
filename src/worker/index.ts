@@ -16,6 +16,7 @@ import { maintenanceEnd } from "./domain/maintenance";
 import { isAllowedMutationOrigin } from "./domain/security";
 import { InputError, parseInput } from "./domain/settings";
 import { createAccessRoutes } from "./routes/access";
+import { createAnnouncementsRoutes } from "./routes/announcements";
 import { createChannelsRoutes } from "./routes/channels";
 import { createChecksRoutes } from "./routes/checks";
 import { createPortsRoutes } from "./routes/ports";
@@ -23,13 +24,14 @@ import { createHeartbeatsRoutes, createPingRoutes } from "./routes/heartbeats";
 import { createJourneysRoutes } from "./routes/journeys";
 import { createIncidentsRoutes, createMaintenanceRoutes, createSettingsRoutes } from "./routes/operations";
 import { parseId } from "./routes/params";
+import { allowEmbedding, createPublicStatusRoutes } from "./routes/public-status";
 import { createSitesRoutes } from "./routes/sites";
 import { runQueueBatch, runScheduled } from "./scheduled";
 import { sendTestAlert } from "./services/alert-delivery";
 import { exportBackup, exportSchema, importBackup, importSchema } from "./services/backup";
 import { RegionProbe } from "./services/region-probe";
 import type { MonitorQueueMessage } from "./services/scheduler";
-import { forgetStatusPage, publicStatus } from "./services/status-page";
+import { forgetStatusPage } from "./services/status-page";
 import type { Env } from "./types";
 
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
@@ -61,6 +63,8 @@ app.use("/api/ping/*", async (context, next) => {
 });
 app.route("/api/ping", createPingRoutes());
 
+// Outside secureHeaders, which would otherwise have the last word on who may embed a badge.
+app.use("/api/status/badge/*", allowEmbedding);
 app.use("/api/*", secureHeaders({ xFrameOptions: "DENY", referrerPolicy: "no-referrer" }));
 const limitBody = (kilobytes: number) =>
   bodyLimit({
@@ -92,12 +96,7 @@ app.get("/api/health", async (context) => {
 });
 
 /** Unauthenticated on purpose, and answers only once the owner has published the page. */
-app.get("/api/status", async (context) => {
-  const page = await publicStatus(context.env.DB);
-  if (!page) return context.json({ error: "There is no public status page here" }, 404);
-  context.header("cache-control", "public, max-age=15");
-  return context.json(page);
-});
+app.route("/api/status", createPublicStatusRoutes());
 
 app.use("/api/*", async (context, next) => {
   const problems = authConfigProblems(context.env);
@@ -259,6 +258,7 @@ app.route("/api/sites/:siteId/journeys", createJourneysRoutes());
 app.route("/api/channels", createChannelsRoutes());
 app.route("/api/heartbeats", createHeartbeatsRoutes());
 app.route("/api/incidents", createIncidentsRoutes());
+app.route("/api/announcements", createAnnouncementsRoutes());
 app.route("/api/maintenance", createMaintenanceRoutes());
 app.route("/api/settings", createSettingsRoutes());
 app.route("/api/access", createAccessRoutes());

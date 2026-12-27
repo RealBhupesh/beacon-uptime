@@ -6,6 +6,7 @@ const RESOURCES: Record<string, { table: string; label: string }> = {
   channels: { table: "alert_channels", label: "alert channel" },
   heartbeats: { table: "heartbeats", label: "heartbeat" },
   maintenance: { table: "maintenance_windows", label: "maintenance window" },
+  announcements: { table: "status_announcements", label: "announcement" },
   users: { table: "users", label: "team member" },
   keys: { table: "api_keys", label: "API key" },
 };
@@ -59,6 +60,7 @@ export function describeActivity(method: string, path: string, body?: { enabled?
   const lookup = id ? { table: resource.table, id } : undefined;
   const verb =
     rest[0] === "enabled" ? (body?.enabled ? "Resumed" : "Paused")
+    : rest[0] === "end" ? "Ended"
     : rest[0] === "test" ? "Tested"
     : rest[0] === "discovery" ? "Searched for endpoints of"
     : method === "DELETE" ? "Deleted"

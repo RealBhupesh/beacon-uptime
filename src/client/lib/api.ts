@@ -102,11 +102,24 @@ export interface CheckEvidence {
 
 export type PublicStatus = "operational" | "degraded" | "outage" | "maintenance" | "unknown";
 
+export interface Announcement {
+  id: number;
+  name: string;
+  body: string;
+  severity: "info" | "warning" | "outage";
+  endsAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  active: boolean;
+}
+
 export interface StatusPageData {
   title: string;
   description: string;
   updatedAt: string;
   overall: PublicStatus;
+  /** Missing only in an answer cached from before an upgrade. */
+  announcements?: Array<Omit<Announcement, "id" | "active">>;
   sites: Array<{ name: string; status: PublicStatus; uptime30d: number | null; daily: SiteDetailData["daily"] }>;
   incidents: Array<{ site: string; openedAt: string; closedAt: string | null; updates: Array<{ body: string; createdAt: string }> }>;
   maintenance: Array<{ name: string; sites: string[]; activeUntil: string | null; startsAt: string | null; durationMinutes: number }>;

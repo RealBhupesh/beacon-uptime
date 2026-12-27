@@ -128,6 +128,10 @@ Beacon alerts once the interval plus the allowed delay has passed, and again whe
 
 Choose the sites and publish the page under **Status page**; it is then public at `https://<your-worker>/status`. It shows names, status, uptime, incident times, announced maintenance and notes marked as public. It never contains addresses, checks, error messages, causes or people. Until it is published, the address answers 404.
 
+- **Announcements:** write a message for problems the checks cannot see, with a severity and an optional end. It appears at the top of the page at once and stays until it ends, for at most 50 stored announcements. Only the severity *outage* changes the page's headline and the overall badge. Announcements never change a site's status or uptime, send no alerts and are not part of an export.
+- **Feed:** `https://<your-worker>/api/status/feed.xml` is an Atom feed with the incidents, public notes and announcements of the last 14 days. The page links it with JavaScript, so give readers that cannot find it by themselves the full address.
+- **Badges:** copy the HTML or Markdown for a small SVG under **Status page**. `/api/status/badge/overall.svg` covers the whole page and every published site has its own address; add `?show=uptime` for the uptime of the last 30 days. The overall uptime is the average of the sites. An address holds a random key instead of the site's id, survives renaming and unpublishing, and is new after an import into another account. Sites that show your badge, such as GitHub, may cache it for longer than Beacon's one minute.
+
 ### Team and API keys
 
 The owner signs in with the password from `ADMIN_PASSWORD_HASH` and no username. Under **Settings**, add up to 20 people who can either change everything or only look. Changing a role, blocking someone or setting a new password takes effect immediately.

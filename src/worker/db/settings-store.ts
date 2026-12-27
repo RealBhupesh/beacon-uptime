@@ -46,6 +46,11 @@ export class SettingsStore {
   }
 
   async saveStatusPage(settings: StatusPageSettings): Promise<void> {
-    await this.write("status_page", settings);
+    await this.write("status_page", { ...settings, updatedAt: new Date().toISOString() });
+  }
+
+  async statusPageSavedAt(): Promise<string | null> {
+    const stored = JSON.parse((await this.read("status_page")) ?? "{}") as { updatedAt?: string };
+    return stored.updatedAt ?? null;
   }
 }

@@ -263,7 +263,10 @@ export class InsightStore {
 
   async setPublishedSites(siteIds: number[]): Promise<void> {
     await this.database
-      .prepare("UPDATE sites SET status_visible = id IN (SELECT value FROM json_each(?1))")
+      .prepare(
+        `UPDATE sites SET status_visible = id IN (SELECT value FROM json_each(?1)),
+           status_key = COALESCE(status_key, lower(hex(randomblob(8))))`,
+      )
       .bind(JSON.stringify(siteIds))
       .run();
   }
@@ -272,7 +275,7 @@ export class InsightStore {
   async published(now: Date, windows: MaintenanceWindow[]) {
     const since = new Date(now.getTime() - 14 * 24 * 60 * 60_000).toISOString();
     const [siteRows, dailyRows, incidentRows, noteRows] = await this.database.batch<Record<string, unknown>>([
-      this.database.prepare("SELECT id, name, current_status AS status FROM sites WHERE status_visible = 1 AND enabled = 1 ORDER BY name"),
+      this.database.prepare("SELECT id, name, current_status AS status, status_key AS key FROM sites WHERE status_visible = 1 AND enabled = 1 ORDER BY name"),
       this.database
         .prepare(
           `SELECT c.site_id AS siteId, d.day, SUM(d.total) AS total, SUM(d.up) AS up
@@ -297,7 +300,7 @@ export class InsightStore {
         )
         .bind(since),
     ]);
-    const visible = siteRows.results.map((row) => ({ id: Number(row.id), name: String(row.name), status: String(row.status) }));
+    const visible = siteRows.results.map((row) => ({ id: Number(row.id), name: String(row.name), status: String(row.status), key: row.key as string | null }));
     return {
       sites: visible,
       windows: windows.filter((window) => window.enabled && window.announce && visible.some((site) => window.allSites || window.siteIds.includes(site.id))),

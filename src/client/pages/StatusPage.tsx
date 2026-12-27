@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { format, formatDistanceStrict } from "date-fns";
-import { CircleAlert, CircleCheck, CircleDashed, Gauge, Wrench } from "lucide-react";
+import { CircleAlert, CircleCheck, CircleDashed, Gauge, Rss, Wrench } from "lucide-react";
 import { useEffect } from "react";
 import { DailyBars, DailyLegend } from "../components/DailyUptime";
+import { severities } from "../lib/announcements";
 import { api, ApiError, type PublicStatus, type StatusPageData } from "../lib/api";
 import { formatSeconds, formatUptime } from "../lib/format";
 
@@ -35,15 +36,36 @@ export function StatusPage() {
   }
   const overall = states[data.overall];
   const Icon = overall.icon;
+  const announcements = data.announcements ?? [];
+  // Announced by hand: the list below may still show every site as operational.
+  const headline = data.overall === "outage" && !data.sites.some((site) => site.status === "outage") ? "An outage is reported" : overall.headline;
   return (
     <main className="public-status">
+      <link rel="alternate" type="application/atom+xml" title={data.title} href="/api/status/feed.xml" />
       <header>
         <h1>{data.title}</h1>
         {data.description && <p>{data.description}</p>}
       </header>
+      {announcements.length > 0 && (
+        <section className="announcements" aria-label="Announcements">
+          {announcements.map((entry, index) => {
+            const { label, tone, icon: Mark } = severities[entry.severity];
+            return (
+              <article key={index} className={`status-${tone}`}>
+                <Mark size={20} aria-hidden="true" />
+                <div>
+                  <h2>{entry.name}</h2>
+                  <p>{entry.body}</p>
+                  <small>{label} · {moment(entry.createdAt)}{entry.updatedAt !== entry.createdAt && `, updated ${moment(entry.updatedAt)}`}{entry.endsAt && ` · until ${moment(entry.endsAt)}`}</small>
+                </div>
+              </article>
+            );
+          })}
+        </section>
+      )}
       <section className={`overall status-${overall.tone}`} role="status">
         <Icon size={24} />
-        <strong>{overall.headline}</strong>
+        <strong>{headline}</strong>
         <time dateTime={data.updatedAt}>Updated {format(new Date(data.updatedAt), "HH:mm")}</time>
       </section>
 
@@ -92,6 +114,7 @@ export function StatusPage() {
           </article>
         ))}
       </section>
+      <footer><a href="/api/status/feed.xml"><Rss size={14} aria-hidden="true" /> Follow updates in a feed reader</a></footer>
     </main>
   );
 }
