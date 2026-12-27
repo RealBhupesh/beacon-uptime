@@ -30,9 +30,13 @@ export function PortsTab({ siteId, checks }: { siteId: number; checks: Check[] }
         method: editing ? "PUT" : "POST",
         body: JSON.stringify(portFormToPayload(form)),
       }),
-    onSuccess: async () => {
-      setEditing(null);
-      setForm(emptyPortForm);
+    onMutate: () => form,
+    onSuccess: async (_result, _input, submitted) => {
+      // Whatever was typed while saving stays.
+      if (form === submitted) {
+        setEditing(null);
+        setForm(emptyPortForm);
+      }
       await refresh();
     },
   });

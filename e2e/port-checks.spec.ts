@@ -88,3 +88,26 @@ test("shows a viewer the port checks and their evidence, but no controls", async
   await expect(page.getByLabel("Check name")).toBeHidden();
   await expect(page.getByRole("button", { name: "Edit Mail server" })).toBeHidden();
 });
+
+test("keeps what is typed while a port check is being saved", async ({ page }) => {
+  await mockApi(page);
+  let finish = () => {};
+  const held = new Promise<void>((resolve) => { finish = resolve; });
+  await page.route("**/api/sites/5/ports", async (route) => {
+    await held;
+    await route.fulfill({ status: 200, json: { ok: true } });
+  });
+  await page.goto("/monitors/5");
+  await page.getByRole("button", { name: "Ports" }).click();
+  const name = page.getByLabel("Check name");
+  const save = page.getByRole("button", { name: "Save port check" });
+  await name.fill("Database");
+  await page.getByLabel("Host", { exact: true }).fill("db.example.com");
+  await page.getByLabel("Port", { exact: true }).fill("5432");
+  await save.click();
+  await expect(save).toBeDisabled();
+  await name.fill("Cache");
+  finish();
+  await expect(save).toBeEnabled();
+  await expect(name).toHaveValue("Cache");
+});

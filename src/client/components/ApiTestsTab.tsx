@@ -36,9 +36,13 @@ export function ApiTestsTab({ siteId, checks }: ApiTestsTabProps) {
         method: editing ? "PUT" : "POST",
         body: JSON.stringify(formToPayload(form, editing ?? undefined)),
       }),
-    onSuccess: async () => {
-      setEditing(null);
-      setForm(emptyCheckForm);
+    onMutate: () => form,
+    onSuccess: async (_result, _input, submitted) => {
+      // Whatever was typed while saving stays.
+      if (form === submitted) {
+        setEditing(null);
+        setForm(emptyCheckForm);
+      }
       await refresh();
     },
   });

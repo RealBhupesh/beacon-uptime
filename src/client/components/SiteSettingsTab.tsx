@@ -28,6 +28,7 @@ export function SiteSettingsTab({ site }: SiteSettingsTabProps) {
   const [regions, setRegions] = useState(() => JSON.parse(site.regionsJson ?? "[]") as string[]);
   const [labels, setLabels] = useState(() => siteLabels(site.labelsJson).join(", "));
   const [checkIntervalMinutes, setCheckIntervalMinutes] = useState(site.checkIntervalMinutes ?? 1);
+  const [uptimeTarget, setUptimeTarget] = useState(String(site.uptimeTarget ?? 99.9));
   const dashboard = useQuery({ queryKey: ["dashboard"], queryFn: () => api<DashboardData>("/api/dashboard") });
   const save = useMutation({
     mutationFn: () =>
@@ -45,6 +46,7 @@ export function SiteSettingsTab({ site }: SiteSettingsTabProps) {
           regions,
           labels: parseLabels(labels),
           checkIntervalMinutes,
+          uptimeTarget: Number(uptimeTarget),
         }),
       }),
     onSuccess: () => queryClient.invalidateQueries(),
@@ -66,6 +68,7 @@ export function SiteSettingsTab({ site }: SiteSettingsTabProps) {
         <label>TLS warning threshold<div className="input-suffix"><input type="number" min={1} max={90} value={certificateWarningDays} onChange={(event) => setCertificateWarningDays(Number(event.target.value))} /><span>days</span></div></label>
         <label>Sandbox hosts <span>comma separated</span><textarea rows={4} value={sandboxHosts} onChange={(event) => setSandboxHosts(event.target.value)} placeholder="sandbox.example.com, api-test.example.com" /></label>
         <label className="check-line"><input type="checkbox" checked={discoveryEnabled} onChange={(event) => setDiscoveryEnabled(event.target.checked)} /><span><strong>Public discovery enabled</strong><small>Reruns remain read-only and same-origin.</small></span></label>
+        <label>Uptime target <span>used in reports</span><div className="input-suffix"><input required type="number" min={50} max={100} step={0.001} value={uptimeTarget} onChange={(event) => setUptimeTarget(event.target.value)} /><span>%</span></div></label>
         <label>Report the site as slow at<select value={slowFactor} onChange={(event) => setSlowFactor(Number(event.target.value))}>
           {!SLOWDOWNS.some(([factor]) => factor === slowFactor) && <option value={slowFactor}>{slowFactor}× its normal</option>}
           {SLOWDOWNS.map(([factor, label]) => <option key={factor} value={factor}>{label}</option>)}
@@ -89,7 +92,7 @@ export function SiteSettingsTab({ site }: SiteSettingsTabProps) {
         <p className="eyebrow">Safety policy</p>
         <h3>Production remains read-only.</h3>
         <p>Only manually created checks may use mutating methods. Browser journeys and checkout probes must stay on the sandbox hosts listed here.</p>
-        <dl><div><dt>Automatic methods</dt><dd>GET · HEAD · OPTIONS</dd></div><div><dt>Response limit</dt><dd>First 1 MB</dd></div><div><dt>Request timeout</dt><dd>10 seconds</dd></div><div><dt>Raw retention</dt><dd>30 days</dd></div></dl>
+        <dl><div><dt>Automatic methods</dt><dd>GET · HEAD · OPTIONS</dd></div><div><dt>Response limit</dt><dd>First 1 MB</dd></div><div><dt>Request timeout</dt><dd>10 seconds</dd></div><div><dt>Raw retention</dt><dd>30 days</dd></div><div><dt>Report history</dt><dd>13 months</dd></div></dl>
       </aside>
     </div>
   );

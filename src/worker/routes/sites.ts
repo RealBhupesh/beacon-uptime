@@ -121,6 +121,7 @@ export function createSitesRoutes(dependencies: Dependencies = {}) {
       regionsJson: input.regions && JSON.stringify(input.regions),
       labelsJson: input.labels && JSON.stringify(input.labels),
       checkIntervalMinutes: input.checkIntervalMinutes,
+      uptimeTarget: input.uptimeTarget,
     });
     return site ? context.json(site) : context.json({ error: "Site not found" }, 404);
   });

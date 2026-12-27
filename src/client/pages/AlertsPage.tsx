@@ -39,8 +39,10 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
           region: form.kind === "pagerduty" && (form.secret || regionChanged) ? form.region : undefined,
         }),
       }),
-    onSuccess: async () => {
-      setForm(emptyForm);
+    onMutate: () => form,
+    onSuccess: async (_result, _input, submitted) => {
+      // Whatever was typed while saving stays.
+      setForm((current) => (current === submitted ? emptyForm : current));
       await refresh();
     },
   });

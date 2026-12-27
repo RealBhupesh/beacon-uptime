@@ -34,8 +34,10 @@ export function AnnouncementsPanel({ published }: { published: boolean }) {
         body: JSON.stringify({ name, body, severity, endsAt }),
       });
     },
-    onSuccess: async () => {
-      setForm(emptyForm);
+    onMutate: () => form,
+    onSuccess: async (_result, _input, submitted) => {
+      // Whatever was typed while saving stays.
+      setForm((current) => (current === submitted ? emptyForm : current));
       await refresh();
     },
   });

@@ -3,6 +3,7 @@ import { drizzle } from "drizzle-orm/d1";
 import { alertStatements, compactTime } from "./alert-queue";
 import { LimitError } from "../domain/errors";
 import { maintenanceEnd } from "../domain/maintenance";
+import { historyStartFor, retentionCutoff } from "../domain/retention";
 import type { HeartbeatTransition } from "../domain/heartbeats";
 import { overtakenBy, pageSubject } from "../domain/pagerduty";
 import { MaintenanceStore } from "./maintenance-store";
@@ -158,6 +159,8 @@ export class D1Repository {
   async getSiteDetail(id: number) {
     const site = await this.db.select().from(sites).where(eq(sites.id, id)).get();
     if (!site) return null;
+    // Older incidents are kept for reports only and no longer have their timeline.
+    const since = retentionCutoff().toISOString();
     const [checkRows, secretRows, candidateRows, journeyRows, incidentRows, incidentJourneyRows, warningRows, eventRows, noteRows, domain, windows] = await Promise.all([
       this.db.select().from(httpChecks).where(eq(httpChecks.siteId, id)).orderBy(asc(httpChecks.id)),
       this.db
@@ -184,12 +187,12 @@ export class D1Repository {
            FROM site_incidents i
            LEFT JOIN incident_checks ic ON ic.incident_id = i.id
            LEFT JOIN http_checks hc ON hc.id = ic.check_id
-           WHERE i.site_id = ?1
+           WHERE i.site_id = ?1 AND (i.closed_at IS NULL OR i.closed_at >= ?2)
            GROUP BY i.id
            ORDER BY i.opened_at DESC
            LIMIT 100`,
         )
-        .bind(id)
+        .bind(id, since)
         .all(),
       this.binding
         .prepare(
@@ -198,9 +201,9 @@ export class D1Repository {
            FROM incident_journeys ij
            JOIN journeys j ON j.id = ij.journey_id
            JOIN site_incidents i ON i.id = ij.incident_id
-           WHERE i.site_id = ?1`,
+           WHERE i.site_id = ?1 AND (i.closed_at IS NULL OR i.closed_at >= ?2)`,
         )
-        .bind(id)
+        .bind(id, since)
         .all(),
       this.db
         .select()
@@ -218,17 +221,17 @@ export class D1Repository {
           `SELECT e.incident_id, e.kind, e.occurred_at, e.message, c.name
            FROM incident_events e JOIN site_incidents i ON i.id = e.incident_id
            LEFT JOIN http_checks c ON c.id = e.check_id
-           WHERE i.site_id = ?1 ORDER BY e.id DESC LIMIT 1000`,
+           WHERE i.site_id = ?1 AND (i.closed_at IS NULL OR i.closed_at >= ?2) ORDER BY e.id DESC LIMIT 1000`,
         )
-        .bind(id)
+        .bind(id, since)
         .all(),
       this.binding
         .prepare(
           `SELECT n.id, n.incident_id, n.author, n.body, n.public, n.created_at
            FROM incident_notes n JOIN site_incidents i ON i.id = n.incident_id
-           WHERE i.site_id = ?1 ORDER BY n.id`,
+           WHERE i.site_id = ?1 AND (i.closed_at IS NULL OR i.closed_at >= ?2) ORDER BY n.id`,
         )
-        .bind(id)
+        .bind(id, since)
         .all(),
       this.db.select().from(siteDomains).where(eq(siteDomains.siteId, id)).get(),
       new MaintenanceStore(this.binding).list(),
@@ -319,6 +322,7 @@ export class D1Repository {
     regions?: string[];
     labels?: string[];
     checkIntervalMinutes?: number;
+    uptimeTarget?: number;
   }) {
     const now = new Date().toISOString();
     const existing = await this.db.select({ count: sql<number>`count(*)` }).from(sites).get();
@@ -337,6 +341,7 @@ export class D1Repository {
         regionsJson: input.regions && JSON.stringify(input.regions),
         labelsJson: input.labels && JSON.stringify(input.labels),
         checkIntervalMinutes: input.checkIntervalMinutes,
+        uptimeTarget: input.uptimeTarget,
         createdAt: now,
         updatedAt: now,
       })
@@ -1471,16 +1476,20 @@ export class D1Repository {
       `DELETE FROM journey_results WHERE id IN (
          SELECT r.id FROM journeys j CROSS JOIN journey_results r
            ON r.journey_id = j.id AND r.checked_at < ?1 LIMIT ?2)`,
-      `DELETE FROM site_incidents WHERE id IN (
-         SELECT id FROM site_incidents WHERE closed_at IS NOT NULL AND closed_at < ?1 LIMIT ?2)`,
+      // The summary of an incident stays for reports, everything recorded about it goes with the raw results.
+      ...["incident_events", "incident_checks", "incident_journeys", "incident_notes"].map(
+        // Starts at the oldest incident that still has details, so kept summaries are not read every hour.
+        // The + keeps SQLite on that range instead of walking every closed incident.
+        (table) => `DELETE FROM ${table} WHERE rowid IN (
+         SELECT e.rowid FROM site_incidents i CROSS JOIN ${table} e ON e.incident_id = i.id
+         WHERE i.id >= (SELECT MIN(incident_id) FROM ${table}) AND +i.closed_at < ?1 LIMIT ?2)`,
+      ),
       `DELETE FROM notifications WHERE id IN (SELECT id FROM notifications WHERE created_at < ?1 LIMIT ?2)`,
       `DELETE FROM heartbeat_events WHERE id IN (
          SELECT id FROM heartbeat_events WHERE occurred_at < ?1 LIMIT ?2)`,
       `DELETE FROM discovery_runs WHERE id IN (SELECT id FROM discovery_runs WHERE started_at < ?1 LIMIT ?2)`,
       `DELETE FROM operational_warnings WHERE id IN (
          SELECT id FROM operational_warnings WHERE occurred_at < ?1 LIMIT ?2)`,
-      `DELETE FROM check_daily_stats WHERE (check_id, day) IN (
-         SELECT check_id, day FROM check_daily_stats WHERE day < substr(?1, 1, 10) LIMIT ?2)`,
       `DELETE FROM journey_evidence WHERE id IN (SELECT id FROM journey_evidence WHERE created_at < ?1 LIMIT ?2)`,
       // The activity log is kept for 90 days.
       `DELETE FROM audit_log WHERE id IN (
@@ -1489,10 +1498,20 @@ export class D1Repository {
          SELECT client FROM login_attempts WHERE window_started_at < ?1 LIMIT ?2)`,
       `DELETE FROM leases WHERE key IN (SELECT key FROM leases WHERE expires_at < ?1 LIMIT ?2)`,
     ];
+    const history = [
+      `DELETE FROM site_incidents WHERE id IN (SELECT id FROM site_incidents WHERE closed_at < ?1 LIMIT ?2)`,
+      `DELETE FROM check_daily_stats WHERE (check_id, day) IN (
+         SELECT d.check_id, d.day FROM http_checks c CROSS JOIN check_daily_stats d
+           ON d.check_id = c.id AND d.day < ?1 LIMIT ?2)`,
+    ];
+    const historyDay = historyStartFor(cutoff);
     let deleted = 0;
-    for (const statement of statements) {
+    for (const [statement, before] of [
+      ...statements.map((sql) => [sql, cutoff]),
+      ...history.map((sql) => [sql, historyDay]),
+    ]) {
       for (let batch = 0; batch < maxBatches; batch += 1) {
-        const result = await this.binding.prepare(statement).bind(cutoff, batchSize).run();
+        const result = await this.binding.prepare(statement).bind(before, batchSize).run();
         const changes = result.meta.changes ?? 0;
         deleted += changes;
         if (changes < batchSize) break;

@@ -137,6 +137,7 @@ export async function exportBackup(env: Env, passphrase?: string) {
       regions: parseRegions(site.regionsJson),
       labels: parse(site.labelsJson),
       checkIntervalMinutes: site.checkIntervalMinutes,
+      uptimeTarget: site.uptimeTarget,
       statusVisible: site.statusVisible,
       checks: exportedChecks,
       journeys: exportedJourneys,

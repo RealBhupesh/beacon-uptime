@@ -163,6 +163,7 @@ export interface SiteInput {
   regions?: string[];
   labels?: string[];
   checkIntervalMinutes?: number;
+  uptimeTarget?: number;
 }
 
 export interface SiteDetailData {
@@ -184,6 +185,7 @@ export interface SiteDetailData {
     regionsJson?: string;
     labelsJson?: string;
     checkIntervalMinutes?: number;
+    uptimeTarget?: number;
   };
   maintenanceUntil?: string | null;
   domain?: {

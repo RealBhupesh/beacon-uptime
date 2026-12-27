@@ -26,6 +26,7 @@ import { createJourneysRoutes } from "./routes/journeys";
 import { createIncidentsRoutes, createMaintenanceRoutes, createSettingsRoutes } from "./routes/operations";
 import { parseId } from "./routes/params";
 import { allowEmbedding, createPublicStatusRoutes } from "./routes/public-status";
+import { createReportsRoutes } from "./routes/reports";
 import { createSitesRoutes } from "./routes/sites";
 import { createTwoFactorRoutes } from "./routes/two-factor";
 import { runQueueBatch, runScheduled } from "./scheduled";
@@ -291,6 +292,7 @@ app.route("/api/incidents", createIncidentsRoutes());
 app.route("/api/announcements", createAnnouncementsRoutes());
 app.route("/api/maintenance", createMaintenanceRoutes());
 app.route("/api/settings", createSettingsRoutes());
+app.route("/api/reports", createReportsRoutes());
 app.route("/api/access", createAccessRoutes());
 
 app.post("/api/export", async (context) =>

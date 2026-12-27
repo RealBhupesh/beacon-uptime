@@ -28,6 +28,12 @@ export const siteInputSchema = z.object({
     .optional(),
   labels: labelsSchema.optional(),
   checkIntervalMinutes: checkIntervalSchema.optional(),
+  uptimeTarget: z
+    .number("Enter an uptime target")
+    .min(50, "Choose an uptime target between 50 and 100")
+    .max(100, "Choose an uptime target between 50 and 100")
+    .refine((value) => Math.abs(value * 1000 - Math.round(value * 1000)) < 1e-6, "Uptime targets can have at most three decimals")
+    .optional(),
 });
 
 export type SiteInput = z.input<typeof siteInputSchema>;
@@ -43,6 +49,7 @@ export interface ValidatedSiteInput {
   regions?: Region[];
   labels?: string[];
   checkIntervalMinutes?: number;
+  uptimeTarget?: number;
 }
 
 export function validateSiteInput(input: SiteInput): ValidatedSiteInput {
