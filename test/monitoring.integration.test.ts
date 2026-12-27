@@ -1,9 +1,16 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { InsightStore } from "../src/worker/db/insight-store";
+import { MaintenanceStore } from "../src/worker/db/maintenance-store";
 import { D1Repository } from "../src/worker/db/repository";
+import { SettingsStore } from "../src/worker/db/settings-store";
 import { encryptSecretJson, importEncryptionKey } from "../src/worker/domain/crypto";
 import { evaluateHeartbeat } from "../src/worker/domain/heartbeats";
+import { alertSettingsSchema } from "../src/worker/domain/settings";
 import { runScheduled } from "../src/worker/scheduled";
 import { executeDueChecks } from "../src/worker/services/check-executor";
+import { deliverNotifications } from "../src/worker/services/alert-delivery";
+import { DomainWatcher } from "../src/worker/services/domain-watcher";
+import { detectSlowdowns, sendReminders, sendWeeklySummary, watchDomains } from "../src/worker/services/insights";
 import type { Env } from "../src/worker/types";
 import { applyMigration, createDatabase, migrationFiles } from "./support/database";
 
@@ -19,18 +26,19 @@ beforeAll(async () => {
 });
 afterAll(() => dispose());
 beforeEach(async () => {
-  for (const table of ["notifications", "operational_warnings", "sites", "leases", "system_state", "alert_channels", "heartbeats"]) {
+  for (const table of ["notifications", "operational_warnings", "sites", "leases", "system_state", "alert_channels", "heartbeats", "journey_evidence", "maintenance_windows", "users", "api_keys", "audit_log"]) {
     await database.prepare(`DELETE FROM ${table}`).run();
   }
 });
 
 const rows = async <T>(sql: string) => (await database.prepare(sql).all<T>()).results;
 const site = (name = "Shop") => repository.createSite({ name, primaryUrl: `https://${name.toLowerCase()}.example/` });
-const run = async (offset: number, fetcher: (url: string) => Response | Promise<Response>, encryptionKey?: string) =>
+const run = async (offset: number, fetcher: (url: string) => Response | Promise<Response>, encryptionKey?: string, maintenance?: Set<number>) =>
   executeDueChecks(repository, await repository.listDueHttpChecks(), minute(offset), {
     encryptionKey,
     fetch: async (input) => fetcher(String(input)),
     confirmationDelayMs: 0,
+    maintenance,
   });
 const up = () => new Response("ok");
 const down = () => new Response("no", { status: 503 });
@@ -283,5 +291,168 @@ describe("upgrade migration", () => {
     } finally {
       await old.dispose();
     }
+  });
+});
+
+describe("maintenance", () => {
+  it("records checks without alerting, opening incidents or touching uptime", async () => {
+    const { id } = await site();
+    const planned = new Set([id]);
+    await run(0, up);
+    await run(1, down, undefined, planned);
+    expect(await rows("SELECT id FROM site_incidents")).toEqual([]);
+    expect(await rows("SELECT id FROM notifications")).toEqual([]);
+    expect(await rows("SELECT total, up FROM check_daily_stats")).toEqual([{ total: 1, up: 1 }]);
+    expect(await rows("SELECT maintenance FROM http_check_results ORDER BY id")).toEqual([{ maintenance: 0 }, { maintenance: 1 }]);
+    // Still down when the work should be over: now it is an outage.
+    await run(2, down);
+    expect(await rows("SELECT kind FROM notifications")).toEqual([{ kind: "down" }]);
+    // An outage from before a window can end during it.
+    await run(3, up, undefined, planned);
+    expect(await repository.getOpenSiteIncident(id)).toBeNull();
+  });
+
+  it("finds the sites covered right now", async () => {
+    const shop = await site();
+    const blog = await site("Blog");
+    const store = new MaintenanceStore(database);
+    const window = await store.create({
+      name: "Deploy", allSites: false, siteIds: [shop.id], startLocal: "2026-06-13T10:00", timeZone: "UTC",
+      durationMinutes: 30, repeat: "none", announce: true,
+    });
+    expect([...(await store.siteIdsAt(minute(0)))]).toEqual([shop.id]);
+    expect([...(await store.siteIdsAt(minute(60)))]).toEqual([]);
+    await store.update(window.id, { ...window, allSites: true });
+    expect([...(await store.siteIdsAt(minute(0)))].sort()).toEqual([shop.id, blog.id].sort());
+  });
+});
+
+describe("alert rules", () => {
+  const channel = async (name: string, rules: object) => {
+    const row = await repository.createAlertChannel({ kind: "webhook", name, host: "x", envelopeJson: "{}" });
+    await repository.updateAlertChannel(row.id, { rulesJson: JSON.stringify(rules) });
+    return row.id;
+  };
+
+  it("routes outages by site and jobs by choice", async () => {
+    const shop = await site();
+    const blog = await site("Blog");
+    const all = await channel("all", {});
+    const shopOnly = await channel("shop", { siteIds: [shop.id], jobs: false });
+    const none = await channel("jobs", { siteIds: [], jobs: true });
+    await new SettingsStore(database).saveEmailRules({ siteIds: [blog.id], jobs: false, summary: false, quiet: null });
+    await run(0, (url) => (url.includes("shop") ? down() : up()));
+    expect((await rows<{ channel_id: number | null }>("SELECT channel_id FROM notifications ORDER BY id")).map((row) => row.channel_id)).toEqual([all, shopOnly]);
+    await database.prepare("DELETE FROM notifications").run();
+    const heartbeat = await repository.createHeartbeat({ name: "Backup", token: "a", periodSeconds: 60, graceSeconds: 60 });
+    await repository.transitionHeartbeat(heartbeat, { status: "down", event: { kind: "missed", message: "m", occurredAt: minute(0).toISOString() } });
+    expect((await rows<{ channel_id: number | null }>("SELECT channel_id FROM notifications ORDER BY id")).map((row) => row.channel_id)).toEqual([all, none]);
+  });
+
+  it("holds alerts during quiet hours and keeps only what still matters", async () => {
+    await site();
+    const key = "0123456789abcdef0123456789abcdef";
+    const envelope = JSON.stringify(await encryptSecretJson({ url: "https://hook.example/", secret: null }, await importEncryptionKey(key)));
+    const id = await channel("night", { quiet: { start: "00:00", end: "23:59", timeZone: "UTC" } });
+    await repository.updateAlertChannel(id, { envelopeJson: envelope });
+    const fetcher = vi.fn(async () => new Response("ok"));
+    vi.stubGlobal("fetch", fetcher);
+    vi.useFakeTimers({ now: new Date("2026-06-13T12:00:00Z"), toFake: ["Date"] });
+    try {
+      const env = { DB: database, ENCRYPTION_KEY: key } as Env;
+      await run(0, down);
+      await run(1, up);
+      await deliverNotifications(env, repository, minute(1));
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(await rows(`SELECT kind, status FROM notifications WHERE channel_id = ${id} ORDER BY id`)).toEqual([
+        { kind: "down", status: "failed" }, { kind: "recovery", status: "pending" },
+      ]);
+      await repository.updateAlertChannel(id, { rulesJson: "{}" });
+      await deliverNotifications(env, repository, minute(2));
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reminds until someone acknowledges", async () => {
+    const { id } = await site();
+    await run(0, down);
+    await new SettingsStore(database).saveAlerts(alertSettingsSchema.parse({ reminderMinutes: 30 }));
+    const reminders = () => rows<{ payload_json: string }>("SELECT payload_json FROM notifications WHERE kind = 'reminder'");
+    await sendReminders(database, minute(29));
+    expect(await reminders()).toEqual([]);
+    await sendReminders(database, minute(30));
+    await sendReminders(database, minute(31));
+    expect(await reminders()).toHaveLength(1);
+    expect((await reminders())[0].payload_json).toContain("Down for 30 min");
+    await sendReminders(database, minute(60));
+    expect(await reminders()).toHaveLength(2);
+    await new InsightStore(database).acknowledge((await repository.getOpenSiteIncident(id))!.id, "Ada");
+    await sendReminders(database, minute(120));
+    expect(await reminders()).toHaveLength(2);
+  });
+});
+
+describe("trends", () => {
+  it("reports a slowdown once and its end once", async () => {
+    const { id } = await site();
+    const [check] = await repository.getPrimaryCheck(id);
+    await database.prepare("INSERT INTO check_daily_stats (check_id, day, total, up, latency_total_ms) VALUES (?1, '2026-06-12', 1440, 1440, 144000)").bind(check.check.id).run();
+    const record = async (from: number, latencyMs: number) => {
+      for (let offset = from; offset < from + 12; offset += 1) {
+        await repository.recordHttpCheckResult({
+          checkId: check.check.id, checkedAt: minute(offset).toISOString(), runKey: `r${offset}`, manual: false, state: "healthy",
+          reason: "healthy", message: "", statusCode: 200, latencyMs, assertionsJson: "[]", excerpt: null,
+        });
+      }
+    };
+    await record(0, 900);
+    await detectSlowdowns(database, minute(12));
+    await detectSlowdowns(database, minute(17));
+    expect(await rows("SELECT kind FROM notifications")).toEqual([{ kind: "slow" }]);
+    expect((await repository.getSite(id))?.slowSince).not.toBeNull();
+    await record(40, 110);
+    await detectSlowdowns(database, minute(52));
+    expect(await rows("SELECT kind FROM notifications ORDER BY id")).toEqual([{ kind: "slow" }, { kind: "recovery" }]);
+    expect((await repository.getSite(id))?.slowSince).toBeNull();
+  });
+
+  it("saves domain findings and sends the weekly summary once", async () => {
+    const { id } = await site();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const watcher = new DomainWatcher(async (input) => {
+      const url = new URL(input);
+      if (url.host === "data.iana.org") return Response.json({ services: [[["example"], ["https://rdap.example/"]]] });
+      if (url.host === "rdap.example") return Response.json({ events: [{ eventAction: "expiration", eventDate: "2026-06-15T00:00:00Z" }] });
+      return Response.json({ Status: 0, Answer: [{ name: "shop.example", type: 2, data: "ns1.host.example." }] });
+    });
+    await watchDomains(database, minute(0), watcher);
+    await watchDomains(database, minute(1), watcher);
+    expect(await rows("SELECT kind FROM notifications")).toEqual([{ kind: "domain" }]);
+    expect((await repository.getSiteDetail(id))?.domain).toMatchObject({ expiresAt: "2026-06-15T00:00:00.000Z", dnsError: null });
+    await repository.updateSite(id, { primaryUrl: "https://moved.example/" });
+    expect((await repository.getSiteDetail(id))?.domain).toBeNull();
+
+    await database.prepare("DELETE FROM notifications").run();
+    const saved = JSON.stringify(alertSettingsSchema.parse({ summary: { enabled: true, weekday: 6, hour: 10, timeZone: "UTC" } }));
+    await database.prepare("INSERT INTO system_state (key, value) VALUES ('alert_settings', ?1)").bind(saved).run();
+    await sendWeeklySummary(database, minute(0));
+    await sendWeeklySummary(database, minute(1));
+    const sent = await rows<{ kind: string; payload_json: string }>("SELECT kind, payload_json FROM notifications");
+    expect(sent.map((row) => row.kind)).toEqual(["summary"]);
+    expect(sent[0].payload_json).toContain("Shop: no checks ran");
+  });
+
+  it("keeps only the latest screenshots", async () => {
+    const { id } = await site();
+    const journey = await repository.createJourney({ siteId: id, name: "Checkout", createdAt: "", updatedAt: "" });
+    for (let index = 0; index < 7; index += 1) {
+      await repository.saveJourneyEvidence({ journeyId: journey.id, runKey: `k${index}`, imageBase64: `image${index}`, createdAt: minute(index).toISOString() });
+    }
+    const [stored] = await repository.listJourneys(id);
+    expect(stored.evidence).toHaveLength(5);
+    expect(await repository.getJourneyEvidence(stored.evidence[0].id)).toBe("image6");
   });
 });

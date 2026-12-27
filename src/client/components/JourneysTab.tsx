@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { formatDistanceToNow } from "date-fns";
+import { format, formatDistanceToNow } from "date-fns";
 import { Footprints, Pause, Pencil, Play, Plus, Send, Trash2 } from "lucide-react";
 import { useRef, useState, type FormEvent } from "react";
 import { api, type SiteDetailData } from "../lib/api";
@@ -113,6 +113,14 @@ export function JourneysTab({ siteId, journeys, sandboxHosts }: JourneysTabProps
                 <div><strong>{journey.name}</strong><code>{journey.steps.length} ordered steps · {journey.secretsConfigured ? "secrets configured" : "no secrets"}{journey.lastRunAt ? ` · ran ${formatDistanceToNow(new Date(journey.lastRunAt), { addSuffix: true })}` : ""}</code></div>
                 <StatusPill status={journey.currentStatus} enabled={journey.enabled} />
                 {journey.currentStatus === "down" && journey.lastMessage && <p className="form-error saved-message">{journey.lastMessage}</p>}
+                {journey.evidence && journey.evidence.length > 0 && (
+                  <ul className="evidence-shots" aria-label={`Failure screenshots of ${journey.name}`}>
+                    {journey.evidence.map((shot) => {
+                      const taken = format(new Date(shot.createdAt), "MMM d, HH:mm");
+                      return <li key={shot.id}><a href={`/api/evidence/${shot.id}`} target="_blank" rel="noreferrer"><img src={`/api/evidence/${shot.id}`} alt={`Page when it failed on ${taken}`} loading="lazy" /><small>{taken}</small></a></li>;
+                    })}
+                  </ul>
+                )}
                 <div className="saved-actions">
                   <button className="button button-secondary" onClick={() => test.mutate(journey.id)} disabled={test.isPending}><Send size={14} /> {test.isPending && test.variables === journey.id ? "Running…" : "Test now"}</button>
                   <button className="icon-button" onClick={() => open(journey)} aria-label={`Edit ${journey.name}`}><Pencil size={14} /></button>

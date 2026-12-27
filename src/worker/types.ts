@@ -8,5 +8,6 @@ export interface Env {
   ALERT_FROM: string;
   ENCRYPTION_KEY?: string;
   MONITOR_QUEUE?: Queue<import("./services/scheduler").MonitorQueueMessage>;
+  REGION_PROBE?: DurableObjectNamespace;
   BROWSER?: import("@cloudflare/playwright").BrowserWorker;
 }

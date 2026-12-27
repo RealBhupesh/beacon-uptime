@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { DiscoveryService } from "../services/discovery-service";
-import { HttpCheckRunner, type HttpCheckResult } from "../services/http-check-runner";
-import { SiteIncidentService } from "../services/site-incident-service";
+import type { D1Repository } from "../db/repository";
+import { checkOptions } from "../scheduled";
+import { executeDueChecks } from "../services/check-executor";
 import {
   validateSiteInput,
   validationFields,
@@ -25,6 +26,7 @@ export interface SitesRouteRepository {
   deleteSite(id: number): Promise<void>;
   updateHttpCheck(id: number, input: Record<string, unknown>): Promise<unknown>;
   deleteHttpCheck(id: number): Promise<void>;
+  getCheckResult(siteId: number, resultId: number): Promise<unknown>;
   listDiscoveryCandidates(siteId: number): Promise<unknown[]>;
 }
 
@@ -73,61 +75,13 @@ export function createSitesRoutes(dependencies: Dependencies = {}) {
     const site = await context.var.repository.createSite(input);
     const checkPrimary =
       dependencies.checkPrimary ??
-      (async (target: { id: number; name?: string; primaryUrl: string }) => {
-        const detail = (await context.var.repository.getSiteDetail(target.id)) as
-          | {
-              site?: { id: number; name: string; primaryUrl: string };
-              checks?: Array<{
-                id: number;
-                siteId: number;
-                kind: string;
-                name: string;
-                url: string;
-                method: string;
-                headersJson: string;
-                body: string | null;
-                bodyType: string | null;
-                assertionsJson: string;
-              }>;
-            }
-          | null;
-        const primary = detail?.checks?.find((check) => check.kind === "primary");
-        if (!detail?.site || !primary) throw new Error("Primary check was not created");
-        const runner = new HttpCheckRunner(context.var.repository as never, {
-          fetch: (request, init) => fetch(request, init),
-        });
-        const checkedAt = new Date();
-        const result = await runner.runOne(
-          {
-            id: primary.id,
-            siteId: primary.siteId,
-            name: primary.name,
-            url: primary.url,
-            method: primary.method as "GET",
-            headers: JSON.parse(primary.headersJson),
-            secretHeaders: [],
-            auth: { type: "none" },
-            body: primary.body,
-            bodyType: primary.bodyType as null,
-            assertions: JSON.parse(primary.assertionsJson),
-          },
-          {
-            checkedAt,
-            runKey: `initial:${primary.id}:${checkedAt.toISOString()}`,
-            manual: false,
-          },
-        );
-        await new SiteIncidentService(context.var.repository as never).apply({
-          siteId: detail.site.id,
-          siteName: detail.site.name,
-          siteUrl: detail.site.primaryUrl,
-          checkId: primary.id,
-          checkName: primary.name,
-          checkedAt: result.checkedAt,
-          state: result.state,
-          message: result.message,
-        });
-        return result satisfies HttpCheckResult;
+      (async (target: { id: number }) => {
+        const repository = context.var.repository as unknown as D1Repository;
+        const now = new Date();
+        const rows = await repository.getPrimaryCheck(target.id);
+        const [result] = await executeDueChecks(repository, rows, now, await checkOptions(context.env, now));
+        if (!result) throw new Error("Primary check was not created");
+        return result;
       });
     const firstCheck = await bestEffort("first check", () => checkPrimary(site));
     const discover =
@@ -159,6 +113,10 @@ export function createSitesRoutes(dependencies: Dependencies = {}) {
       certificateWarningDays: input.certificateWarningDays,
       sandboxHostsJson: JSON.stringify(input.sandboxHosts),
       discoveryEnabled: input.discoveryEnabled,
+      slowFactor: input.slowFactor,
+      domainMonitoring: input.domainMonitoring,
+      dnsAddresses: input.dnsAddresses,
+      regionsJson: input.regions && JSON.stringify(input.regions),
     });
     return site ? context.json(site) : context.json({ error: "Site not found" }, 404);
   });
@@ -190,6 +148,14 @@ export function createSitesRoutes(dependencies: Dependencies = {}) {
           { fetch: (request, init) => fetch(request, init) },
         ).discover(target));
     return context.json(await discover(detail.site));
+  });
+
+  routes.get("/:id/results/:resultId", async (context) => {
+    const result = await context.var.repository.getCheckResult(
+      parseId(context.req.param("id")),
+      parseId(context.req.param("resultId")),
+    );
+    return result ? context.json(result) : context.json({ error: "Result not found" }, 404);
   });
 
   routes.get("/:id/discovery", async (context) =>

@@ -1,4 +1,5 @@
 import { D1Repository } from "./db/repository";
+import { MaintenanceStore } from "./db/maintenance-store";
 import { shouldWarnCertificate } from "./domain/certificates";
 import { decryptSecretJson, importEncryptionKey, type SecretEnvelope } from "./domain/crypto";
 import { evaluateHeartbeat } from "./domain/heartbeats";
@@ -6,7 +7,9 @@ import { mapPool } from "./domain/http";
 import type { JourneyStep } from "./domain/journeys";
 import { deliverNotifications } from "./services/alert-delivery";
 import { executeDueChecks, type DueCheckRow } from "./services/check-executor";
+import { detectSlowdowns, sendReminders, sendWeeklySummary, watchDomains } from "./services/insights";
 import { JourneyRunner, openCloudflareJourneyPage } from "./services/journey-runner";
+import { regionConfirmation } from "./services/region-probe";
 import { MonitorScheduler, type MonitorQueueMessage, type ScheduledCheck } from "./services/scheduler";
 import { SiteIncidentService } from "./services/site-incident-service";
 import { TlsCertificateInspector } from "./services/tls-inspector";
@@ -15,6 +18,15 @@ import type { Env } from "./types";
 type ScheduledDueCheck = ScheduledCheck & { row: DueCheckRow };
 
 const outboundFetch = (input: RequestInfo | URL, init?: RequestInit) => fetch(input, init);
+
+export async function checkOptions(env: Env, now: Date) {
+  return {
+    encryptionKey: env.ENCRYPTION_KEY,
+    fetch: outboundFetch,
+    maintenance: await new MaintenanceStore(env.DB).siteIdsAt(now),
+    confirmFrom: regionConfirmation(env),
+  };
+}
 
 async function runNextJourney(env: Env, repository: D1Repository, checkedAt: Date): Promise<void> {
   const [journey] = await repository.listDueJourneys(1);
@@ -68,6 +80,7 @@ async function runNextJourney(env: Env, repository: D1Repository, checkedAt: Dat
   );
   if (result.state === "unknown") return;
   await repository.resolveOperationalWarnings("browser_run", journey.siteId, checkedAt.toISOString());
+  if (result.state === "down" && (await new MaintenanceStore(env.DB).siteIdsAt(checkedAt)).has(detail.id)) return;
   await new SiteIncidentService(repository).applyJourney({
     siteId: detail.id,
     siteName: detail.name,
@@ -80,10 +93,13 @@ async function runNextJourney(env: Env, repository: D1Repository, checkedAt: Dat
   });
 }
 
-async function refreshCertificates(repository: D1Repository, checkedAt: Date): Promise<void> {
+async function refreshCertificates(env: Env, repository: D1Repository, checkedAt: Date): Promise<void> {
   const inspector = new TlsCertificateInspector();
   const now = checkedAt.toISOString();
-  await mapPool(await repository.listSitesDueForCertificateCheck(checkedAt), 5, async (site) => {
+  const due = await repository.listSitesDueForCertificateCheck(checkedAt);
+  if (due.length === 0) return;
+  const quieted = await new MaintenanceStore(env.DB).siteIdsAt(checkedAt);
+  await mapPool(due, 5, async (site) => {
     let expiresAt = site.certificateExpiresAt;
     try {
       expiresAt = await inspector.inspect(site.primaryUrl);
@@ -94,6 +110,7 @@ async function refreshCertificates(repository: D1Repository, checkedAt: Date): P
     }
     if (
       expiresAt &&
+      !quieted.has(site.id) &&
       shouldWarnCertificate(expiresAt, site.certificateWarningDays, site.lastCertificateAlertAt, checkedAt)
     ) {
       await repository.enqueueCertificateNotification({
@@ -142,13 +159,19 @@ export function createScheduler(env: Env, repository = new D1Repository(env.DB))
           repository,
           (checks as ScheduledDueCheck[]).map((check) => check.row),
           checkedAt,
-          { encryptionKey: env.ENCRYPTION_KEY, fetch: outboundFetch },
+          await checkOptions(env, checkedAt),
         );
         return [];
       },
       runJourneys: (checkedAt) => runNextJourney(env, repository, checkedAt),
       evaluateHeartbeats: () => evaluateHeartbeats(repository),
-      refreshTls: (checkedAt) => refreshCertificates(repository, checkedAt),
+      insights: {
+        reminders: { everyMinutes: 1, run: (now) => sendReminders(env.DB, now) },
+        slowdowns: { everyMinutes: 5, run: (now) => detectSlowdowns(env.DB, now) },
+        domains: { everyMinutes: 1, run: (now) => watchDomains(env.DB, now) },
+        summary: { everyMinutes: 1, run: (now) => sendWeeklySummary(env.DB, now) },
+      },
+      refreshTls: (checkedAt) => refreshCertificates(env, repository, checkedAt),
       deliverNotifications: (checkedAt) => deliverNotifications(env, repository, checkedAt),
     },
     env.MONITOR_QUEUE,
@@ -164,11 +187,9 @@ export async function runQueueBatch(batch: MessageBatch<MonitorQueueMessage>, en
   for (const message of batch.messages) {
     try {
       if (message.body.kind === "http-shard") {
+        const scheduledAt = new Date(message.body.scheduledAt);
         const rows = await repository.getHttpChecksByIds(message.body.checkIds ?? []);
-        await executeDueChecks(repository, rows, new Date(message.body.scheduledAt), {
-          encryptionKey: env.ENCRYPTION_KEY,
-          fetch: outboundFetch,
-        });
+        await executeDueChecks(repository, rows, scheduledAt, await checkOptions(env, scheduledAt));
       }
       message.ack();
     } catch (error) {

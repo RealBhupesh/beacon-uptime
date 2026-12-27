@@ -1,10 +1,9 @@
 import { Hono } from "hono";
-import type { D1Repository } from "../db/repository";
+import type { AppContext } from "../context";
 import { createHeartbeatToken, evaluateHeartbeat, validateHeartbeatInput } from "../domain/heartbeats";
-import type { Env } from "../types";
 import { parseId, readEnabled } from "./params";
 
-type RouteContext = { Bindings: Env; Variables: { repository: D1Repository } };
+type RouteContext = AppContext;
 
 /** Public: jobs authenticate with nothing but the unguessable token in the address. */
 export function createPingRoutes() {
@@ -44,7 +43,12 @@ export function createHeartbeatsRoutes() {
     }
   }
 
-  routes.get("/", async (context) => context.json({ heartbeats: await context.var.repository.listHeartbeats() }));
+  routes.get("/", async (context) => {
+    const heartbeats = await context.var.repository.listHeartbeats();
+    // The address is a credential: whoever has it can report a job as fine.
+    const canManage = context.var.principal.role === "admin";
+    return context.json({ heartbeats: heartbeats.map((entry) => (canManage ? entry : { ...entry, token: null })) });
+  });
 
   routes.post("/", async (context) => {
     const { input, error } = parse(await context.req.json());

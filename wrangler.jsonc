@@ -43,6 +43,11 @@
   "browser": {
     "binding": "BROWSER"
   },
+  // Repeats a failed check from the regions chosen for a site. Holds no data.
+  "durable_objects": {
+    "bindings": [{ "name": "REGION_PROBE", "class_name": "RegionProbe" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RegionProbe"] }],
   "observability": {
     "enabled": true
   }

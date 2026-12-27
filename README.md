@@ -1,6 +1,6 @@
 # Beacon Uptime
 
-A private, one-owner uptime monitor built for Cloudflare. Beacon monitors up to 10 sites, discovers safe same-origin endpoints, runs authenticated API checks every minute, executes one sandbox browser journey per hour, and retains 30 days of history in D1.
+A private uptime monitor for you and your team, built for Cloudflare. Beacon monitors up to 10 sites, discovers safe same-origin endpoints, runs authenticated API checks every minute, executes one sandbox browser journey per hour, and retains 30 days of history in D1.
 
 ## Features
 
@@ -12,6 +12,15 @@ A private, one-owner uptime monitor built for Cloudflare. Beacon monitors up to 
 - Heartbeats for cron jobs and backups: Beacon alerts when a job stops checking in
 - API tests and journeys can be edited without entering their saved credentials again
 - Failures are confirmed by a second request before an incident opens
+- Public status page with the sites you choose, their 30-day uptime, incidents and planned maintenance
+- Maintenance windows, once or repeating, that silence outage alerts and stay out of uptime
+- Alert rules per destination, quiet hours, reminders for open outages and a weekly summary
+- Incident timeline with acknowledgement, cause, and private or public notes
+- Evidence for failures: the start of the response, and a screenshot of a failed journey
+- Warnings for expiring domains, changed DNS records and sites much slower than their own normal
+- Optional confirmation of an outage from up to three other regions
+- Separate logins with admin and view-only roles, API keys and an activity log
+- Export and import of the whole setup, with credentials encrypted by a passphrase
 - Password-protected operations dashboard with signed HTTP-only sessions
 - 30-day uptime, latency history, incident ledger, pause/resume, and manual tests
 - One-minute Cloudflare Cron Trigger with overlap protection and concurrency capped at five
@@ -92,7 +101,7 @@ The one-minute Cron Trigger, Queue consumer, and Browser Rendering binding are d
 
 Add up to five Slack, Discord or webhook destinations on the **Alerts** page. They need `ENCRYPTION_KEY`, because a webhook URL lets anyone who has it post. Email is optional once a channel exists.
 
-Webhooks receive a JSON `POST` with `id`, `kind` (`down`, `recovery`, `certificate` or `test`), `name`, `url`, `message` and `occurredAt`. Answer with any 2xx status; 429, 5xx and timeouts are retried. A retry can repeat an alert, so use `id` to ignore duplicates. With a signing secret, compare `x-beacon-signature` with `sha256=` plus the hex HMAC-SHA256 of `<x-beacon-timestamp>.<raw body>`, and reject old timestamps.
+Webhooks receive a JSON `POST` with `id`, `kind` (`down`, `recovery`, `reminder`, `slow`, `certificate`, `domain`, `dns`, `summary` or `test`), `name`, `url`, `message` and `occurredAt`. Answer with any 2xx status; 429, 5xx and timeouts are retried. A retry can repeat an alert, so use `id` to ignore duplicates. With a signing secret, compare `x-beacon-signature` with `sha256=` plus the hex HMAC-SHA256 of `<x-beacon-timestamp>.<raw body>`, and reject old timestamps.
 
 ### Heartbeats
 
@@ -104,19 +113,46 @@ Create a heartbeat on the **Heartbeats** page and request its address after each
 
 Beacon alerts once the interval plus the allowed delay has passed, and again when the job is back. Add `/fail` to the address to report a failure immediately. Nothing is expected before the first ping, and resuming a paused heartbeat restarts its schedule. Heartbeats are separate from sites and do not affect uptime.
 
+### Status page
+
+Choose the sites and publish the page under **Status page**; it is then public at `https://<your-worker>/status`. It shows names, status, uptime, incident times, announced maintenance and notes marked as public. It never contains addresses, checks, error messages, causes or people. Until it is published, the address answers 404.
+
+### Team and API keys
+
+The owner signs in with the password from `ADMIN_PASSWORD_HASH` and no username. Under **Settings**, add up to 20 people who can either change everything or only look. Changing a role, blocking someone or setting a new password takes effect immediately.
+
+API keys work on the same `/api` routes the dashboard uses, except team members, keys, activity, export and import:
+
+```bash
+curl -fsS https://<your-worker>/api/sites \
+  -H "Authorization: Bearer bcn_..." -H "Content-Type: application/json" \
+  -d '{"name":"Shop","primaryUrl":"https://shop.example.com"}'
+```
+
+### Moving to another account
+
+Export under **Settings** with a passphrase, deploy the new Worker, then import the file there. The new Worker may use a different `ENCRYPTION_KEY`. Without a passphrase, the file holds no credentials: affected tests and journeys arrive paused, alert channels must be added again and heartbeats get new addresses. History, team members and API keys are never exported. An import only adds; it does not change what is already there.
+
 ### Upgrading an existing deployment
 
 - **Regenerate `ADMIN_PASSWORD_HASH`** with `npm run password:hash`. Earlier hashes used 210,000 PBKDF2 iterations, which deployed Workers reject (the limit is 100,000), so they are refused.
-- `npm run deploy` applies migrations `0003` and `0004` before publishing. The first backfills daily statistics from existing results; the second adds alert channels and heartbeats.
+- `npm run deploy` applies migrations `0003` to `0005` before publishing. The first backfills daily statistics from existing results; the others add tables and columns without changing existing data. It also creates the `RegionProbe` Durable Object, which the Free plan supports.
+- Domain monitoring and slowdown alerts are on for existing sites. Turn them off in a site's settings if you do not want them.
 - Keep `ENCRYPTION_KEY` unchanged. Changing it makes stored credentials unreadable; affected checks are skipped with a warning until you save them again.
 - Changing the password or `SESSION_SECRET` signs out every session.
 
 ## Operations
 
-- **Limits:** 10 sites, 110 enabled checks, 20 heartbeats and 5 alert channels. Use the Workers Paid plan for more than a handful of checks: the Free plan's per-invocation CPU and D1 query limits are easy to exceed, and one-minute checks write about 1,440 results per check per day.
+- **Limits:** 10 sites, 110 enabled checks, 20 heartbeats, 5 alert channels, 50 maintenance windows, 20 team members and 20 API keys. Use the Workers Paid plan for more than a handful of checks: the Free plan's per-invocation CPU and D1 query limits are easy to exceed, and one-minute checks write about 1,440 results per check per day.
 - **Alerts:** a failing scheduled GET, HEAD or OPTIONS check is repeated after two seconds; mutating checks are never repeated. Undelivered alerts are retried up to 10 times, then shown on the dashboard.
+- **Maintenance:** checks keep running and are listed, but do not count. If a site is still down when the window ends, the next check opens an incident. Heartbeats are not covered; pause them instead.
+- **Quiet hours:** alerts wait until quiet hours end. A site that recovered meanwhile sends only its recovery.
+- **Slowdowns:** compare the last minutes of a site's main check with its own average, and need about half a day of history first.
+- **Regions:** only a failing GET, HEAD or OPTIONS check is repeated elsewhere. If any chosen region reaches the site it counts as degraded, not down. Cloudflare treats the region as a strong hint, not a guarantee.
+- **Domains:** expiry comes from the public registry (RDAP), which some endings such as `.io` do not offer. DNS records come from Cloudflare's public resolver, which therefore sees the monitored host names. A change is reported once it has been seen twice.
+- **Evidence:** saved credentials and secret-looking fields are removed from responses, and typed secrets are covered in screenshots. Pages can still show other private data to signed-in users. The five latest screenshots per journey are kept.
 - **TLS expiry:** read over a separate TLS 1.2 connection. Workers cannot open such connections to hosts behind Cloudflare, and TLS 1.3-only servers encrypt their certificate, so those sites show the expiry as not available. Uptime checks are unaffected.
-- **Retention:** raw results, incidents and daily statistics older than 30 days are deleted hourly.
+- **Retention:** raw results, incidents and daily statistics older than 30 days are deleted hourly; the activity log is kept for 90 days.
 - **Logs:** failures are logged with their stage; follow them with `npx wrangler tail`.
 - **Backups:** D1 Time Travel can restore an earlier state with `npx wrangler d1 time-travel restore uptime-monitor`.
 
@@ -135,4 +171,4 @@ The same steps run in GitHub Actions. Integration tests apply the real migration
 
 ## Security notes
 
-Beacon rejects localhost and literal private-network URLs, strips URL credentials, follows only bounded same-origin discovery redirects, and limits response inspection to 1 MB. API and journey credentials and webhook URLs are encrypted with `ENCRYPTION_KEY` before entering D1. Only sandbox-confirmed mutating checks and sandbox-host browser journeys are accepted. Sessions use `SameSite=Strict`, HTTP-only cookies, signed expiry data, and same-origin mutation checks. Failed logins are limited to 10 per client address in 15 minutes. Credentials are never forwarded when a check is redirected to another origin, and must be entered again when a test is moved to one. Heartbeat addresses are public by design: they contain a random 192-bit token and can only record a ping.
+Beacon rejects localhost and literal private-network URLs, strips URL credentials, follows only bounded same-origin discovery redirects, and limits response inspection to 1 MB. API and journey credentials and webhook URLs are encrypted with `ENCRYPTION_KEY` before entering D1. Only sandbox-confirmed mutating checks and sandbox-host browser journeys are accepted. Sessions use `SameSite=Strict`, HTTP-only cookies, signed expiry data, and same-origin mutation checks. Failed logins are limited to 10 per client address in 15 minutes. Credentials are never forwarded when a check is redirected to another origin, and must be entered again when a test is moved to one. Team passwords are stored as salted PBKDF2 hashes and API keys as SHA-256 hashes. View-only accounts are refused every change by the Worker, not just by the interface, and do not see heartbeat addresses. Backup credentials are encrypted with AES-GCM under a key derived from the passphrase, so choose a long one. Heartbeat addresses are public by design: they contain a random 192-bit token and can only record a ping.

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_REGIONS_PER_SITE, REGION_CODES, type Region } from "./regions";
 import { normalizePublicUrl } from "./targets";
 
 export const siteInputSchema = z.object({
@@ -10,6 +11,20 @@ export const siteInputSchema = z.object({
     .max(20)
     .default([]),
   discoveryEnabled: z.boolean().default(true),
+  // Left out means unchanged when editing, and the database default for a new site.
+  slowFactor: z
+    .number()
+    .int()
+    .max(20, "Choose a factor up to 20")
+    .refine((value) => value === 0 || value >= 2, "Slowdown alerts need a factor of at least 2")
+    .optional(),
+  domainMonitoring: z.boolean().optional(),
+  dnsAddresses: z.boolean().optional(),
+  regions: z
+    .array(z.enum(REGION_CODES, "Unknown region"))
+    .max(MAX_REGIONS_PER_SITE, `Choose at most ${MAX_REGIONS_PER_SITE} regions`)
+    .transform((regions) => [...new Set(regions)])
+    .optional(),
 });
 
 export type SiteInput = z.input<typeof siteInputSchema>;
@@ -19,6 +34,10 @@ export interface ValidatedSiteInput {
   certificateWarningDays: number;
   sandboxHosts: string[];
   discoveryEnabled: boolean;
+  slowFactor?: number;
+  domainMonitoring?: boolean;
+  dnsAddresses?: boolean;
+  regions?: Region[];
 }
 
 export function validateSiteInput(input: SiteInput): ValidatedSiteInput {

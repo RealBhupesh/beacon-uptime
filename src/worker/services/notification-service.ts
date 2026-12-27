@@ -1,6 +1,6 @@
 import type { AlertEvent } from "../domain/alert-channels";
 
-export type NotificationKind = "down" | "recovery" | "certificate";
+export type NotificationKind = Exclude<AlertEvent["kind"], "test">;
 
 export interface NotificationPayload {
   siteId: number;

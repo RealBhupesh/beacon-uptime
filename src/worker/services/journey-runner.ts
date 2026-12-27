@@ -8,6 +8,8 @@ import {
 } from "../domain/journeys";
 
 const JOURNEY_TIMEOUT_MS = 55_000;
+/** D1 rows may be at most 2 MB. */
+const MAX_SCREENSHOT_CHARS = 1_400_000;
 
 export interface JourneyPage {
   navigate(url: string): Promise<void>;
@@ -20,6 +22,8 @@ export interface JourneyPage {
   assertVisible(locator: JourneyLocator): Promise<void>;
   assertUrl(value: string): Promise<void>;
   currentUrl?(): string;
+  /** A picture with everything typed into the page covered, or null if it cannot be taken. */
+  screenshot?(secrets: string[]): Promise<string | null>;
   close(): Promise<void>;
 }
 
@@ -46,6 +50,7 @@ export interface JourneyRunResult {
 
 export interface JourneyRepository {
   recordJourneyResult(input: JourneyRunResult): Promise<boolean>;
+  saveJourneyEvidence?(input: { journeyId: number; runKey: string; imageBase64: string; createdAt: string }): Promise<number>;
   createOperationalWarning(
     kind: string,
     message: string,
@@ -91,6 +96,32 @@ export class JourneyRunner {
     private readonly runtime: BrowserRuntime,
     private readonly timeoutMs = JOURNEY_TIMEOUT_MS,
   ) {}
+
+  /** Evidence is a bonus: a page that cannot be photographed is still a failed journey. */
+  private async capture(
+    page: JourneyPage,
+    journey: ExecutableJourney,
+    options: { checkedAt: Date; runKey: string },
+  ): Promise<string | null> {
+    if (!page.screenshot || !this.repository.saveJourneyEvidence) return null;
+    try {
+      // Leaving the sandbox is itself a failure, and the page it led to is nobody's test data.
+      const url = page.currentUrl?.();
+      if (url && !isSandboxUrl(url, journey.sandboxHosts)) return null;
+      const imageBase64 = await page.screenshot(Object.values(journey.secrets).filter(Boolean));
+      if (!imageBase64 || imageBase64.length > MAX_SCREENSHOT_CHARS) return null;
+      const id = await this.repository.saveJourneyEvidence({
+        journeyId: journey.id,
+        runKey: options.runKey,
+        imageBase64,
+        createdAt: options.checkedAt.toISOString(),
+      });
+      return `/api/evidence/${id}`;
+    } catch (error) {
+      console.error("Screenshot could not be saved", { journeyId: journey.id, error: String(error) });
+      return null;
+    }
+  }
 
   async run(
     journey: ExecutableJourney,
@@ -143,7 +174,7 @@ export class JourneyRunner {
         message: redactSensitive(failure.message, Object.values(journey.secrets)).slice(0, 1000),
         failedStep: failure.failedStep,
         durationMs: Math.max(0, (this.runtime.now?.() ?? Date.now()) - started),
-        artifactUrl: null,
+        artifactUrl: failure.operational || !page ? null : await this.capture(page, journey, options),
       };
       await this.repository.recordJourneyResult(result);
       if (failure.operational) {
@@ -232,6 +263,15 @@ function journeyPage(page: Page, close: () => Promise<void>): JourneyPage {
     },
     assertUrl: async (value) => {
       if (!page.url().includes(value)) throw new Error(`Expected URL to include "${value}"`);
+    },
+    screenshot: async (secrets) => {
+      // Form fields and embedded frames can hold what was typed; secrets can also be echoed as text.
+      const mask = [
+        page.locator(secrets.length > 0 ? "input, textarea, select, iframe" : "input[type=password], iframe"),
+        ...secrets.map((secret) => page.getByText(secret)),
+      ];
+      const image = await page.screenshot({ type: "jpeg", quality: 50, timeout: 5_000, mask });
+      return image.toString("base64");
     },
     close,
   };

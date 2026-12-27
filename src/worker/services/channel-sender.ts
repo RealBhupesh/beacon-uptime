@@ -1,7 +1,17 @@
 import { alertSubject, type AlertChannelKind, type AlertEvent, type ChannelTarget } from "../domain/alert-channels";
 import { readLimitedBody } from "../domain/http";
 
-const COLORS = { down: 0xea2261, recovery: 0x14866d, certificate: 0xe0a030, test: 0x533afd };
+const COLORS: Record<AlertEvent["kind"], number> = {
+  down: 0xea2261,
+  reminder: 0xea2261,
+  recovery: 0x14866d,
+  certificate: 0xe0a030,
+  slow: 0xe0a030,
+  domain: 0xe0a030,
+  dns: 0xe0a030,
+  summary: 0x533afd,
+  test: 0x533afd,
+};
 const MAX_MESSAGE = 1500;
 
 const escapeSlack = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");

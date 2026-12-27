@@ -2,10 +2,11 @@ import { Activity, ArrowRight, LockKeyhole, ShieldCheck } from "lucide-react";
 import { useState, type FormEvent } from "react";
 
 interface LoginPageProps {
-  onLogin(password: string): Promise<void>;
+  onLogin(password: string, username: string): Promise<void>;
 }
 
 export function LoginPage({ onLogin }: LoginPageProps) {
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -15,7 +16,7 @@ export function LoginPage({ onLogin }: LoginPageProps) {
     setBusy(true);
     setError("");
     try {
-      await onLogin(password);
+      await onLogin(password, username.trim());
     } catch (loginError) {
       setError(loginError instanceof Error ? loginError.message : "Unable to sign in");
     } finally {
@@ -49,9 +50,18 @@ export function LoginPage({ onLogin }: LoginPageProps) {
           <span className="login-icon"><LockKeyhole size={21} /></span>
           <p className="eyebrow">Secure workspace</p>
           <h2>Welcome back</h2>
-          <p>Enter the admin password configured for your private Beacon workspace.</p>
+          <p>Team members sign in with their username. The owner needs only the password.</p>
           <form onSubmit={submit}>
-            <label htmlFor="password">Admin password</label>
+            <label htmlFor="username">Username <span>leave empty if you are the owner</span></label>
+            <input
+              id="username"
+              autoComplete="username"
+              autoCapitalize="none"
+              spellCheck={false}
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+            />
+            <label htmlFor="password">Password</label>
             <input
               id="password"
               type="password"

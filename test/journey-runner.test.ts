@@ -134,3 +134,39 @@ describe("JourneyRunner", () => {
     expect(result.message).toBe('locator.fill("[REDACTED]") failed');
   });
 });
+
+describe("journey screenshots", () => {
+  const journey = {
+    id: 3, siteId: 1, name: "Checkout", sandboxHosts: ["sandbox.example.com"],
+    steps: [{ type: "assertText" as const, value: "Thanks" }], secrets: { card: "4242" },
+  };
+  const options = { checkedAt: new Date("2026-06-13T10:00:00Z"), runKey: "k", manual: false };
+  const failing = (patch: Partial<JourneyPage>): JourneyPage => ({
+    ...page(),
+    assertText: async () => { throw new Error("Text not found"); },
+    ...patch,
+  });
+  const run = async (opened: JourneyPage) => {
+    const save = vi.fn().mockResolvedValue(12);
+    const result = await new JourneyRunner({ ...repository(), saveJourneyEvidence: save }, { openPage: async () => opened }).run(journey, options);
+    return { result, save };
+  };
+
+  it("keeps a picture of a failed page and passes on what must be covered", async () => {
+    const screenshot = vi.fn().mockResolvedValue("aW1hZ2U=");
+    const { result, save } = await run(failing({ screenshot, currentUrl: () => "https://sandbox.example.com/pay" }));
+    expect(screenshot).toHaveBeenCalledWith(["4242"]);
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ journeyId: 3, runKey: "k", imageBase64: "aW1hZ2U=" }));
+    expect(result).toMatchObject({ state: "down", artifactUrl: "/api/evidence/12" });
+  });
+
+  it("takes none outside the sandbox or after a success, and survives a failing camera", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const screenshot = vi.fn().mockResolvedValue("x");
+    expect((await run(failing({ screenshot, currentUrl: () => "https://bank.example/" }))).result.artifactUrl).toBeNull();
+    expect((await run({ ...page(), screenshot })).result.state).toBe("healthy");
+    expect(screenshot).not.toHaveBeenCalled();
+    const broken = await run(failing({ screenshot: async () => { throw new Error("closed"); } }));
+    expect(broken.result).toMatchObject({ state: "down", artifactUrl: null, message: "Text not found" });
+  });
+});

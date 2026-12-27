@@ -131,7 +131,7 @@ export function HeartbeatsPage({ onLogout }: { onLogout(): Promise<void> }) {
                     <code className="wrap">Every {formatSeconds(heartbeat.periodSeconds)}, {formatSeconds(heartbeat.graceSeconds)} late allowed · {heartbeat.lastPingAt ? `last ping ${formatDistanceToNow(new Date(heartbeat.lastPingAt), { addSuffix: true })}` : "waiting for the first ping"}</code>
                   </div>
                   <StatusPill status={heartbeat.currentStatus} enabled={heartbeat.enabled} labels={{ healthy: "On schedule", down: "Needs attention", unknown: "Waiting" }} />
-                  <input className="ping-address" readOnly value={address(heartbeat)} aria-label={`Address for ${heartbeat.name}`} onFocus={(event) => event.target.select()} />
+                  {heartbeat.token && <input className="ping-address" readOnly value={address(heartbeat)} aria-label={`Address for ${heartbeat.name}`} onFocus={(event) => event.target.select()} />}
                   {heartbeat.events.length > 0 && (
                     <ul className="event-list">
                       {heartbeat.events.map((event) => <li key={`${event.kind}-${event.occurredAt}`}><time>{format(new Date(event.occurredAt), "MMM d, HH:mm")}</time><span title={event.message}>{{ missed: "Ping missed", failed: "Failure reported", recovered: "Recovered" }[event.kind]}</span></li>)}

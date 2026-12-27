@@ -33,6 +33,8 @@ interface SchedulerRunners {
   runChecks(checks: ScheduledCheck[], checkedAt: Date): Promise<unknown[]>;
   runJourneys?(checkedAt: Date): Promise<void>;
   evaluateHeartbeats?(): Promise<void>;
+  /** Repeated alerts and trends. Each runs in isolation. */
+  insights?: Record<string, { everyMinutes: number; run(now: Date): Promise<void> }>;
   refreshTls?(checkedAt: Date): Promise<void>;
   deliverNotifications?(checkedAt: Date): Promise<void>;
 }
@@ -116,7 +118,12 @@ export class MonitorScheduler {
     await this.step("notifications", () => this.runners.deliverNotifications?.(now));
     await this.step("tls", () => this.runners.refreshTls?.(now));
     await this.step("hourly", () => this.runHourly(now));
-    // Hourly work can open incidents of its own.
+    // Slow lookups come after the first delivery, so they never hold back an outage alert.
+    const minute = Math.floor(now.getTime() / 60_000);
+    for (const [name, stage] of Object.entries(this.runners.insights ?? {})) {
+      if (minute % stage.everyMinutes === 0) await this.step(name, () => stage.run(now));
+    }
+    // Hourly work and trends can raise alerts of their own.
     await this.step("notifications", () => this.runners.deliverNotifications?.(now));
   }
 

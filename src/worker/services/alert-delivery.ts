@@ -1,7 +1,10 @@
 import { channelWarningKind, type D1Repository } from "../db/repository";
+import { SettingsStore } from "../db/settings-store";
 import { alertSubject, alertText, type AlertEvent, type ChannelTarget } from "../domain/alert-channels";
 import { emailConfigured } from "../domain/config";
 import { decryptSecretJson, importEncryptionKey, type SecretEnvelope } from "../domain/crypto";
+import { isQuiet } from "../domain/schedule";
+import { parseRules } from "../domain/settings";
 import type { Env } from "../types";
 import { ChannelSender } from "./channel-sender";
 import { NotificationService, type AlertTransport } from "./notification-service";
@@ -69,12 +72,19 @@ export async function deliverNotifications(env: Env, repository: D1Repository, c
   if (due.length === 0) return;
   const channels = (await repository.listAlertChannels()).filter((channel) => channel.enabled);
 
+  const now = new Date();
+  const emailQuiet = isQuiet((await new SettingsStore(env.DB).emailRules()).quiet, now);
+
   await Promise.all(
     [...new Set(due.map((notification) => notification.channelId))].map(async (channelId) => {
       const queue = due.filter((notification) => notification.channelId === channelId);
       const channel = channels.find((entry) => entry.id === channelId);
       if (channelId !== null && !channel) return;
       try {
+        if (channel ? isQuiet(parseRules(channel.rulesJson).quiet, now) : emailQuiet) {
+          await repository.dropOvertakenNotifications(channelId);
+          return;
+        }
         await deliverQueue(env, repository, channel ?? null, queue, checkedAt, channels.length > 0);
       } catch (error) {
         console.error("Alert delivery failed", { channelId, error: String(error) });
