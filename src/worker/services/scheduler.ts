@@ -18,7 +18,7 @@ export interface MonitorQueueMessage {
 export interface SchedulerRepository {
   acquireLease(key: string, expiresAt: string): Promise<boolean>;
   releaseLease(key: string): Promise<void>;
-  listDueHttpChecks(limit?: number): Promise<ScheduledCheck[]>;
+  listDueHttpChecks(limit?: number, now?: Date): Promise<ScheduledCheck[]>;
   createOperationalWarning(
     kind: string,
     message: string,
@@ -66,9 +66,10 @@ export class MonitorScheduler {
     }
 
     try {
-      const due = await this.repository.listDueHttpChecks(110);
+      const due = await this.repository.listDueHttpChecks(110, now);
       const direct = due.slice(0, DIRECT_LIMIT);
-      if (direct.length) await this.runners.runChecks(direct, now);
+      // Also with nothing due: the runner closes incidents whose targets were paused or deleted.
+      await this.runners.runChecks(direct, now);
 
       const overflow = due.slice(DIRECT_LIMIT);
       let queued = 0;

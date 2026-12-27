@@ -143,8 +143,8 @@ export function createScheduler(env: Env, repository = new D1Repository(env.DB))
     {
       acquireLease: (key, expiresAt) => repository.acquireLease(key, expiresAt),
       releaseLease: (key) => repository.releaseLease(key),
-      listDueHttpChecks: async (limit) =>
-        (await repository.listDueHttpChecks(limit)).map((row) => ({
+      listDueHttpChecks: async (limit, now) =>
+        (await repository.listDueHttpChecks(limit, now)).map((row) => ({
           id: row.check.id,
           row,
         })) satisfies ScheduledDueCheck[],

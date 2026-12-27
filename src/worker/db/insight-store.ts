@@ -107,9 +107,10 @@ export class InsightStore {
       checkId: number;
       samples: number;
       normalMs: number;
+      intervalMinutes: number;
     }>(
       `SELECT s.id AS siteId, s.name, s.primary_url AS url, s.slow_factor AS factor, s.slow_since AS slowSince,
-         c.id AS checkId, SUM(d.up) AS samples, 1.0 * SUM(d.latency_total_ms) / SUM(d.up) AS normalMs
+         s.check_interval_minutes AS intervalMinutes, c.id AS checkId, SUM(d.up) AS samples, 1.0 * SUM(d.latency_total_ms) / SUM(d.up) AS normalMs
        FROM sites s
        JOIN http_checks c ON c.site_id = s.id AND c.kind = 'primary' AND c.enabled = 1
        JOIN check_daily_stats d ON d.check_id = c.id AND d.day >= ?1 AND d.day < ?2
@@ -120,13 +121,16 @@ export class InsightStore {
     );
   }
 
-  async recentLatencies(checkId: number, since: string): Promise<number[]> {
+  /** One value per interval: the every-minute checks during an outage must not stand for hours of a quiet site. */
+  async recentLatencies(checkId: number, now: Date, intervalMinutes: number, window: { minutes: number; limit: number }): Promise<number[]> {
     const rows = await this.all<{ latency: number }>(
-      `SELECT latency_ms AS latency FROM http_check_results
+      `SELECT latency_ms AS latency, MAX(checked_at) AS at FROM http_check_results
        WHERE check_id = ?1 AND checked_at >= ?2 AND manual = 0 AND maintenance = 0 AND state IN ('healthy', 'degraded')
-       ORDER BY checked_at DESC LIMIT 15`,
+       GROUP BY CAST(strftime('%s', checked_at) AS INTEGER) / CAST(60 * ?3 AS INTEGER) ORDER BY at DESC LIMIT ?4`,
       checkId,
-      since,
+      new Date(now.getTime() - window.minutes * 60_000).toISOString(),
+      intervalMinutes,
+      window.limit,
     );
     return rows.map((row) => row.latency);
   }

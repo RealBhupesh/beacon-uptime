@@ -31,14 +31,20 @@ export interface Activity {
   /** Where the affected item's name can be found. */
   lookup?: { table: string; id: number };
   incidentId?: number;
+  /** Several sites at once. */
+  bulk?: { ids: number[]; enabled: boolean };
 }
 
 /** Puts a successful change into words. null means it is not worth recording. */
-export function describeActivity(method: string, path: string, body?: { enabled?: unknown }): Activity | null {
+export function describeActivity(method: string, path: string, body?: { enabled?: unknown; ids?: unknown }): Activity | null {
   const parts = path.replace(/^\/api\//, "").split("/");
   const named = NAMED[`${method} ${parts.join("/")}`];
   if (named) return { action: named };
   if (parts[0] === "auth") return null;
+  if (method === "PATCH" && parts.join("/") === "sites/enabled") {
+    const ids = Array.isArray(body?.ids) ? body.ids.map(Number) : [];
+    return { action: body?.enabled ? "Resumed sites" : "Paused sites", bulk: { ids, enabled: Boolean(body?.enabled) } };
+  }
   if (parts[0] === "incidents") {
     return { action: ON_INCIDENT[`${method} ${parts[2]}`] ?? "Changed an incident", incidentId: Number(parts[1]) };
   }

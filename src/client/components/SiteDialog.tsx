@@ -1,6 +1,8 @@
 import { Radar, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { SiteInput } from "../lib/api";
+import { parseLabels } from "../lib/site-filter";
+import { OrganizeFields } from "./OrganizeFields";
 
 interface SiteDialogProps {
   busy?: boolean;
@@ -15,10 +17,12 @@ const emptySite: SiteInput = {
   certificateWarningDays: 14,
   sandboxHosts: [],
   discoveryEnabled: true,
+  checkIntervalMinutes: 1,
 };
 
 export function SiteDialog({ busy, error, onClose, onSubmit }: SiteDialogProps) {
   const [value, setValue] = useState(emptySite);
+  const [labels, setLabels] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
 
   // showModal provides focus trapping, focus restoration and Escape handling.
@@ -30,7 +34,7 @@ export function SiteDialog({ busy, error, onClose, onSubmit }: SiteDialogProps) 
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    onSubmit(value);
+    onSubmit({ ...value, labels: parseLabels(labels) });
   }
 
   return (
@@ -63,6 +67,7 @@ export function SiteDialog({ busy, error, onClose, onSubmit }: SiteDialogProps) 
               <span>days</span>
             </div>
           </label>
+          <OrganizeFields labels={labels} interval={value.checkIntervalMinutes ?? 1} onLabels={setLabels} onInterval={(checkIntervalMinutes) => setValue({ ...value, checkIntervalMinutes })} />
           <label className="check-line">
             <input type="checkbox" checked={value.discoveryEnabled} onChange={(event) => setValue({ ...value, discoveryEnabled: event.target.checked })} />
             <span><strong>Discover public endpoints</strong><small>Read-only, same-origin GET/HEAD/OPTIONS checks.</small></span>

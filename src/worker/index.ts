@@ -198,7 +198,7 @@ app.use("/api/*", async (context, next) => {
   const { method, path } = context.req;
   if (READ_METHODS.includes(method)) return next();
   // Read up front: a deleted item has no name left afterwards. Hono keeps the parsed body for the route.
-  const body = path.endsWith("/enabled") ? await context.req.json<{ enabled?: unknown }>().catch(() => undefined) : undefined;
+  const body = path.endsWith("/enabled") ? await context.req.json<{ enabled?: unknown; ids?: unknown }>().catch(() => undefined) : undefined;
   const activity = describeActivity(method, path, body);
   let target: string | null = null;
   if (activity?.lookup) {
@@ -209,11 +209,17 @@ app.use("/api/*", async (context, next) => {
       .prepare("SELECT s.name FROM site_incidents i JOIN sites s ON s.id = i.site_id WHERE i.id = ?1")
       .bind(activity.incidentId)
       .first<string>("name");
+  } else if (activity?.bulk) {
+    // Only the sites this really changes.
+    target = await context.env.DB
+      .prepare("SELECT group_concat(name, ', ') AS names FROM sites WHERE enabled <> ?2 AND id IN (SELECT value FROM json_each(?1))")
+      .bind(JSON.stringify(activity.bulk.ids), activity.bulk.enabled ? 1 : 0)
+      .first<string>("names");
   }
   await next();
   if (!context.res.ok) return;
   forgetStatusPage();
-  if (!activity) return;
+  if (!activity || (activity.bulk && target === null)) return;
   if (target === null && context.res.status === 201) {
     const created = await context.res.clone().json<Record<string, { name?: string } | string>>().catch(() => null);
     const item = [created, created?.site, created?.check, created?.journey].find((entry) => entry && typeof entry === "object" && "name" in entry);

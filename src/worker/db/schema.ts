@@ -89,6 +89,8 @@ export const sites = sqliteTable("sites", {
   domainMonitoring: integer("domain_monitoring", { mode: "boolean" }).notNull().default(true),
   dnsAddresses: integer("dns_addresses", { mode: "boolean" }).notNull().default(false),
   regionsJson: text("regions_json").notNull().default("[]"),
+  labelsJson: text("labels_json").notNull().default("[]"),
+  checkIntervalMinutes: integer("check_interval_minutes").notNull().default(1),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });

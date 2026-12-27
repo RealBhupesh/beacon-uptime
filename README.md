@@ -1,6 +1,6 @@
 # Beacon Uptime
 
-A private uptime monitor for you and your team, built for Cloudflare. Beacon monitors up to 10 sites, discovers safe same-origin endpoints, runs authenticated API checks every minute, executes one sandbox browser journey per hour, and retains 30 days of history in D1.
+A private uptime monitor for you and your team, built for Cloudflare. Beacon monitors up to 10 sites, discovers safe same-origin endpoints, runs authenticated API checks as often as every minute, executes one sandbox browser journey per hour, and retains 30 days of history in D1.
 
 ## Features
 
@@ -21,6 +21,8 @@ A private uptime monitor for you and your team, built for Cloudflare. Beacon mon
 - Optional confirmation of an outage from up to three other regions
 - Separate logins with admin and view-only roles, API keys and an activity log
 - Export and import of the whole setup, with credentials encrypted by a passphrase
+- Labels, search, filters and sorting on the dashboard, with bulk pause and resume
+- A check interval per site, from every minute to every hour
 - Password-protected operations dashboard with signed HTTP-only sessions
 - 30-day uptime, latency history, incident ledger, pause/resume, and manual tests
 - One-minute Cloudflare Cron Trigger with overlap protection and concurrency capped at five
@@ -113,6 +115,18 @@ Create a heartbeat on the **Heartbeats** page and request its address after each
 
 Beacon alerts once the interval plus the allowed delay has passed, and again when the job is back. Add `/fail` to the address to report a failure immediately. Nothing is expected before the first ping, and resuming a paused heartbeat restarts its schedule. Heartbeats are separate from sites and do not affect uptime.
 
+### Organising sites
+
+Give a site up to five labels of 24 characters when you add it or in its settings. The dashboard searches names and addresses, filters by label and status, and sorts by problems, name or response time. The choice is part of the address, so it can be bookmarked. **Pause** and **Resume** next to the filters apply to every site shown, after a confirmation. All of them change together or none does:
+
+```bash
+curl -fsS -X PATCH https://<your-worker>/api/sites/enabled \
+  -H "Authorization: Bearer bcn_..." -H "Content-Type: application/json" \
+  -d '{"ids":[1,2],"enabled":false}'
+```
+
+A site is checked every 1, 5, 15, 30 or 60 minutes, which applies to all of its checks and API tests. Journeys stay hourly. Checks are spread over the interval. An outage can start up to one interval before Beacon notices it, and incidents begin when it was noticed. From then on every check of the site runs each minute until it recovers. New, edited and resumed checks also run within a minute.
+
 ### Status page
 
 Choose the sites and publish the page under **Status page**; it is then public at `https://<your-worker>/status`. It shows names, status, uptime, incident times, announced maintenance and notes marked as public. It never contains addresses, checks, error messages, causes or people. Until it is published, the address answers 404.
@@ -137,17 +151,19 @@ Export under **Settings** with a passphrase, deploy the new Worker, then import 
 
 - **Regenerate `ADMIN_PASSWORD_HASH`** with `npm run password:hash`. Earlier hashes used 210,000 PBKDF2 iterations, which deployed Workers reject (the limit is 100,000), so they are refused.
 - `npm run deploy` applies migrations `0003` to `0005` before publishing. The first backfills daily statistics from existing results; the others add tables and columns without changing existing data. It also creates the `RegionProbe` Durable Object, which the Free plan supports.
+- Migration `0011` adds labels and check intervals. Existing sites keep being checked every minute.
 - Domain monitoring and slowdown alerts are on for existing sites. Turn them off in a site's settings if you do not want them.
 - Keep `ENCRYPTION_KEY` unchanged. Changing it makes stored credentials unreadable; affected checks are skipped with a warning until you save them again.
 - Changing the password or `SESSION_SECRET` signs out every session.
 
 ## Operations
 
-- **Limits:** 10 sites, 110 enabled checks, 20 heartbeats, 5 alert channels, 50 maintenance windows, 20 team members and 20 API keys. Use the Workers Paid plan for more than a handful of checks: the Free plan's per-invocation CPU and D1 query limits are easy to exceed, and one-minute checks write about 1,440 results per check per day.
+- **Limits:** 10 sites, 110 enabled checks, 20 heartbeats, 5 alert channels, 50 maintenance windows, 20 team members and 20 API keys. Use the Workers Paid plan for more than a handful of checks: the Free plan's per-invocation CPU and D1 query limits are easy to exceed, and one-minute checks write about 1,440 results per check per day. A 15-minute interval writes about 96.
 - **Alerts:** a failing scheduled GET, HEAD or OPTIONS check is repeated after two seconds; mutating checks are never repeated. Undelivered alerts are retried up to 10 times, then shown on the dashboard.
 - **Maintenance:** checks keep running and are listed, but do not count. If a site is still down when the window ends, the next check opens an incident. Heartbeats are not covered; pause them instead.
 - **Quiet hours:** alerts wait until quiet hours end. A site that recovered meanwhile sends only its recovery.
-- **Slowdowns:** compare the last minutes of a site's main check with its own average, and need about half a day of history first.
+- **Uptime:** is measured in minutes, not checks. A success stands for the time since the previous check, at most one interval, and a failure for one minute. Rechecking a failing site every minute therefore does not exaggerate an outage. The unknown time between the last success and the first failure is left out.
+- **Slowdowns:** compare the latest results of a site's main check with its own average. They need about half a day of history first, or 30 checks if that takes longer. At one-minute checks a slowdown is reported after about 10 minutes, at longer intervals after two or three slow checks.
 - **Regions:** only a failing GET, HEAD or OPTIONS check is repeated elsewhere. If any chosen region reaches the site it counts as degraded, not down. Cloudflare treats the region as a strong hint, not a guarantee.
 - **Domains:** expiry comes from the public registry (RDAP), which some endings such as `.io` do not offer. DNS records come from Cloudflare's public resolver, which therefore sees the monitored host names. A change is reported once it has been seen twice.
 - **Evidence:** saved credentials and secret-looking fields are removed from responses, and typed secrets are covered in screenshots. Pages can still show other private data to signed-in users. The five latest screenshots per journey are kept.
