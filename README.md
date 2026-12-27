@@ -1,6 +1,6 @@
 # Beacon Uptime
 
-A private uptime monitor for you and your team, built for Cloudflare. Beacon monitors up to 10 sites, discovers safe same-origin endpoints, runs authenticated API checks every minute, executes one sandbox browser journey per hour, and retains 30 days of history in D1.
+A private uptime monitor for you and your team, built for Cloudflare. Beacon monitors up to 10 sites, discovers safe same-origin endpoints, runs authenticated API checks every minute, executes one sandbox browser journey per hour, and keeps 30 days of results and 13 months of daily statistics in D1.
 
 ## Features
 
@@ -22,6 +22,7 @@ A private uptime monitor for you and your team, built for Cloudflare. Beacon mon
 - Separate logins with admin and view-only roles, API keys and an activity log
 - Export and import of the whole setup, with credentials encrypted by a passphrase
 - Password-protected operations dashboard with signed HTTP-only sessions
+- Uptime reports for any period in the last 13 months, against a target per site, as CSV or PDF
 - 30-day uptime, latency history, incident ledger, pause/resume, and manual tests
 - One-minute Cloudflare Cron Trigger with overlap protection and concurrency capped at five
 
@@ -117,6 +118,16 @@ Beacon alerts once the interval plus the allowed delay has passed, and again whe
 
 Choose the sites and publish the page under **Status page**; it is then public at `https://<your-worker>/status`. It shows names, status, uptime, incident times, announced maintenance and notes marked as public. It never contains addresses, checks, error messages, causes or people. Until it is published, the address answers 404.
 
+### Reports
+
+**Reports** shows uptime, average response time, incidents, downtime and the remaining error budget per site for this month, last month, the last 30 or 90 days, or any range in the last 13 months. Set the uptime target in a site's settings; it starts at 99.9%. Download the figures as CSV, or print the page and save it as PDF.
+
+- Days are UTC days, and today counts up to now.
+- Uptime is the share of measured minutes that were up, averaged over all checks of a site and rounded down to three decimals. The error budget is what the target allows to fail of those minutes.
+- Minutes during planned maintenance count towards neither. Downtime is how long incidents were open, so it can differ from the used budget: one failing check of several opens an incident but uses only its share. It can also include maintenance if an outage was already open or a window was added later; that part is shown separately, based on the windows as they are set up now.
+- Periods with gaps of more than an hour and 1% are marked. Pauses, maintenance, the time before a site was added and history deleted before upgrading are not measured. Deleting a site or check deletes its history.
+- The same data is available at `/api/reports?from=2026-01-01&to=2026-01-31`.
+
 ### Team and API keys
 
 The owner signs in with the password from `ADMIN_PASSWORD_HASH` and no username. Under **Settings**, add up to 20 people who can either change everything or only look. Changing a role, blocking someone or setting a new password takes effect immediately.
@@ -136,7 +147,7 @@ Export under **Settings** with a passphrase, deploy the new Worker, then import 
 ### Upgrading an existing deployment
 
 - **Regenerate `ADMIN_PASSWORD_HASH`** with `npm run password:hash`. Earlier hashes used 210,000 PBKDF2 iterations, which deployed Workers reject (the limit is 100,000), so they are refused.
-- `npm run deploy` applies migrations `0003` to `0005` before publishing. The first backfills daily statistics from existing results; the others add tables and columns without changing existing data. It also creates the `RegionProbe` Durable Object, which the Free plan supports.
+- `npm run deploy` applies migrations `0003` to `0008` before publishing. The first backfills daily statistics from existing results; the others add tables and columns without changing existing data. It also creates the `RegionProbe` Durable Object, which the Free plan supports.
 - Domain monitoring and slowdown alerts are on for existing sites. Turn them off in a site's settings if you do not want them.
 - Keep `ENCRYPTION_KEY` unchanged. Changing it makes stored credentials unreadable; affected checks are skipped with a warning until you save them again.
 - Changing the password or `SESSION_SECRET` signs out every session.
@@ -152,7 +163,7 @@ Export under **Settings** with a passphrase, deploy the new Worker, then import 
 - **Domains:** expiry comes from the public registry (RDAP), which some endings such as `.io` do not offer. DNS records come from Cloudflare's public resolver, which therefore sees the monitored host names. A change is reported once it has been seen twice.
 - **Evidence:** saved credentials and secret-looking fields are removed from responses, and typed secrets are covered in screenshots. Pages can still show other private data to signed-in users. The five latest screenshots per journey are kept.
 - **TLS expiry:** read over a separate TLS 1.2 connection. Workers cannot open such connections to hosts behind Cloudflare, and TLS 1.3-only servers encrypt their certificate, so those sites show the expiry as not available. Uptime checks are unaffected.
-- **Retention:** raw results, incidents and daily statistics older than 30 days are deleted hourly; the activity log is kept for 90 days.
+- **Retention:** raw results older than 30 days are deleted hourly, as are the timeline, notes and affected checks of incidents closed that long ago. Daily statistics and the incident itself (times, cause) are kept for 13 months, for reports only. With 110 checks that is about 44,000 rows of daily statistics. The activity log is kept for 90 days.
 - **Logs:** failures are logged with their stage; follow them with `npx wrangler tail`.
 - **Backups:** D1 Time Travel can restore an earlier state with `npx wrangler d1 time-travel restore uptime-monitor`.
 

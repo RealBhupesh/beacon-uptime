@@ -117,6 +117,7 @@ export function createSitesRoutes(dependencies: Dependencies = {}) {
       domainMonitoring: input.domainMonitoring,
       dnsAddresses: input.dnsAddresses,
       regionsJson: input.regions && JSON.stringify(input.regions),
+      uptimeTarget: input.uptimeTarget,
     });
     return site ? context.json(site) : context.json({ error: "Site not found" }, 404);
   });

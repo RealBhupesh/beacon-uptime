@@ -1,5 +1,6 @@
 import type { AlertEvent } from "../domain/alert-channels";
 import type { MaintenanceWindow } from "../domain/maintenance";
+import { retentionCutoff } from "../domain/retention";
 import { alertStatements, compactTime } from "./alert-queue";
 
 export interface DomainRow {
@@ -34,10 +35,11 @@ export class InsightStore {
 
   // Incidents
 
+  /** Incidents past the detail retention live on only as a line in reports and cannot be worked on. */
   getIncident(id: number) {
     return this.database
-      .prepare("SELECT i.id, i.site_id AS siteId, i.closed_at AS closedAt FROM site_incidents i WHERE i.id = ?1")
-      .bind(id)
+      .prepare("SELECT i.id, i.site_id AS siteId, i.closed_at AS closedAt FROM site_incidents i WHERE i.id = ?1 AND (i.closed_at IS NULL OR i.closed_at >= ?2)")
+      .bind(id, retentionCutoff().toISOString())
       .first<{ id: number; siteId: number; closedAt: string | null }>();
   }
 

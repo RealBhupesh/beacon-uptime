@@ -22,6 +22,7 @@ import { createHeartbeatsRoutes, createPingRoutes } from "./routes/heartbeats";
 import { createJourneysRoutes } from "./routes/journeys";
 import { createIncidentsRoutes, createMaintenanceRoutes, createSettingsRoutes } from "./routes/operations";
 import { parseId } from "./routes/params";
+import { createReportsRoutes } from "./routes/reports";
 import { createSitesRoutes } from "./routes/sites";
 import { runQueueBatch, runScheduled } from "./scheduled";
 import { sendTestAlert } from "./services/alert-delivery";
@@ -259,6 +260,7 @@ app.route("/api/heartbeats", createHeartbeatsRoutes());
 app.route("/api/incidents", createIncidentsRoutes());
 app.route("/api/maintenance", createMaintenanceRoutes());
 app.route("/api/settings", createSettingsRoutes());
+app.route("/api/reports", createReportsRoutes());
 app.route("/api/access", createAccessRoutes());
 
 app.post("/api/export", async (context) =>

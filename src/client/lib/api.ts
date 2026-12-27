@@ -146,6 +146,7 @@ export interface SiteInput {
   domainMonitoring?: boolean;
   dnsAddresses?: boolean;
   regions?: string[];
+  uptimeTarget?: number;
 }
 
 export interface SiteDetailData {
@@ -165,6 +166,7 @@ export interface SiteDetailData {
     domainMonitoring?: boolean;
     dnsAddresses?: boolean;
     regionsJson?: string;
+    uptimeTarget?: number;
   };
   maintenanceUntil?: string | null;
   domain?: {

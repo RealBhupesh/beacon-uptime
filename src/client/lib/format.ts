@@ -15,3 +15,13 @@ export function formatSeconds(seconds: number): string {
   const { amount, size } = splitSeconds(seconds);
   return `${amount} ${UNITS.find((unit) => unit.size === size)?.name}${amount === 1 ? "" : "s"}`;
 }
+
+/** Hours are the largest unit, because downtime is compared and added up. */
+export function formatDuration(seconds: number): string {
+  if (seconds === 0) return "0 min";
+  if (seconds < 60) return "under 1 min";
+  const minutes = Math.round(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  if (hours === 0) return `${minutes} min`;
+  return minutes % 60 ? `${hours} h ${minutes % 60} min` : `${hours} h`;
+}

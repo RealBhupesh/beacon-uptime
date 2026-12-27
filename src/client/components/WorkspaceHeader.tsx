@@ -8,6 +8,7 @@ const pages = [
   { to: "/heartbeats", label: "Heartbeats" },
   { to: "/alerts", label: "Alerts" },
   { to: "/maintenance", label: "Maintenance" },
+  { to: "/reports", label: "Reports" },
   { to: "/status-page", label: "Status page" },
   { to: "/settings", label: "Settings" },
 ];

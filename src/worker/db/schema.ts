@@ -1,4 +1,4 @@
-import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const monitors = sqliteTable("monitors", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -89,6 +89,7 @@ export const sites = sqliteTable("sites", {
   domainMonitoring: integer("domain_monitoring", { mode: "boolean" }).notNull().default(true),
   dnsAddresses: integer("dns_addresses", { mode: "boolean" }).notNull().default(false),
   regionsJson: text("regions_json").notNull().default("[]"),
+  uptimeTarget: real("uptime_target").notNull().default(99.9),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
@@ -196,7 +197,10 @@ export const siteIncidents = sqliteTable(
     cause: text("cause").notNull(),
     openingMessage: text("opening_message").notNull(),
   },
-  (table) => [index("site_incidents_site_time_idx").on(table.siteId, table.openedAt)],
+  (table) => [
+    index("site_incidents_site_time_idx").on(table.siteId, table.openedAt),
+    index("site_incidents_closed_idx").on(table.closedAt),
+  ],
 );
 
 export const incidentEvents = sqliteTable(
