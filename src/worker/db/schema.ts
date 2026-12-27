@@ -84,6 +84,8 @@ export const sites = sqliteTable("sites", {
   sandboxHostsJson: text("sandbox_hosts_json").notNull().default("[]"),
   discoveryEnabled: integer("discovery_enabled", { mode: "boolean" }).notNull().default(true),
   statusVisible: integer("status_visible", { mode: "boolean" }).notNull().default(false),
+  /** Names the site in public badge addresses instead of its id. */
+  statusKey: text("status_key").unique("sites_status_key_idx"),
   slowFactor: integer("slow_factor").notNull().default(3),
   slowSince: text("slow_since"),
   domainMonitoring: integer("domain_monitoring", { mode: "boolean" }).notNull().default(true),
@@ -486,3 +488,14 @@ export const auditLog = sqliteTable(
   },
   (table) => [index("audit_log_time_idx").on(table.occurredAt)],
 );
+
+export const statusAnnouncements = sqliteTable("status_announcements", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  uid: text("uid").notNull().unique(),
+  name: text("name").notNull(),
+  body: text("body").notNull(),
+  severity: text("severity", { enum: ["info", "warning", "outage"] }).notNull(),
+  endsAt: text("ends_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});

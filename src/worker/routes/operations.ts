@@ -112,7 +112,7 @@ export function createSettingsRoutes() {
   routes.get("/status-page", async (context) => {
     const [settings, sites] = await Promise.all([
       new SettingsStore(context.env.DB).statusPage(),
-      context.env.DB.prepare("SELECT id, name, status_visible AS visible FROM sites ORDER BY name").all<{ id: number; name: string; visible: number }>(),
+      context.env.DB.prepare("SELECT id, name, status_visible AS visible, status_key AS badgeKey FROM sites ORDER BY name").all<{ id: number; name: string; visible: number; badgeKey: string | null }>(),
     ]);
     return context.json({ ...settings, sites: sites.results.map((site) => ({ ...site, visible: site.visible === 1 })) });
   });
