@@ -36,6 +36,8 @@ export function alertStatements(
     event.occurredAt,
     ...guardValues,
   ];
+  // Reading a weekly summary is not a job for whoever is on call.
+  const summaryless = event.kind === "summary" ? " AND c.kind <> 'pagerduty'" : "";
   const insert = `INSERT INTO notifications
     (site_id, incident_id, channel_id, kind, idempotency_key, status, payload_json, attempts, created_at)`;
   return [
@@ -43,7 +45,7 @@ export function alertStatements(
      WHERE ${wanted("(SELECT value FROM system_state WHERE key = 'email_rules')", alert)} AND ${guard}
      ON CONFLICT (idempotency_key) DO NOTHING`,
     `${insert} SELECT ?1, ?2, c.id, ?3, ?4 || '_channel_' || c.id, 'pending', ?5, 0, ?6
-     FROM alert_channels c WHERE c.enabled = 1 AND ${wanted("c.rules_json", alert)} AND ${guard}
+     FROM alert_channels c WHERE c.enabled = 1 AND ${wanted("c.rules_json", alert)}${summaryless} AND ${guard}
      ON CONFLICT (idempotency_key) DO NOTHING`,
   ].map((statement) => binding.prepare(statement).bind(...values));
 }

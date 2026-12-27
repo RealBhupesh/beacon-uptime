@@ -8,7 +8,7 @@ A private uptime monitor for you and your team, built for Cloudflare. Beacon mon
 - GET/HEAD checks plus sandbox-confirmed mutating API requests with encrypted credentials
 - Guided sandbox browser journeys through Cloudflare Browser Rendering
 - HTTP assertions, latency, grouped incidents, and TLS expiry checks
-- Incident and recovery alerts by email, Slack, Discord or webhook within the same minute, retried separately per destination
+- Incident and recovery alerts by email, Slack, Discord, Microsoft Teams, Telegram, PagerDuty, ntfy or webhook within the same minute, retried separately per destination
 - Heartbeats for cron jobs and backups: Beacon alerts when a job stops checking in
 - API tests and journeys can be edited without entering their saved credentials again
 - Failures are confirmed by a second request before an incident opens
@@ -99,7 +99,12 @@ The one-minute Cron Trigger, Queue consumer, and Browser Rendering binding are d
 
 ### Alert channels
 
-Add up to five Slack, Discord or webhook destinations on the **Alerts** page. They need `ENCRYPTION_KEY`, because a webhook URL lets anyone who has it post. Email is optional once a channel exists.
+Add up to five destinations on the **Alerts** page: Slack, Discord, Microsoft Teams, Telegram, PagerDuty, ntfy or your own webhook. They need `ENCRYPTION_KEY`, because their addresses, tokens and keys let anyone who has them post. Email is optional once a channel exists.
+
+- **Microsoft Teams** needs a webhook from the Workflows app; the older Office connector addresses are retired and refused. Teams accepts a message before the workflow runs, so if a test reports success but nothing appears, look at the workflow's run history.
+- **Telegram** needs a bot token from @BotFather and a chat ID. The bot can only write to people who messaged it first and to groups it was added to.
+- **ntfy** works with ntfy.sh and with your own server over HTTPS at a public address. Topics without access control are readable by anyone who knows the name. ntfy.sh limits requests by address, and Workers share theirs with others, so use an access token if it answers 429.
+- **PagerDuty** needs an Events API v2 integration key. An outage or missed job opens a critical incident, reminders are added to it, and the recovery closes it. A slowdown opens a warning that closes by itself. Certificate, domain and DNS warnings also open a warning incident, but stay open until you resolve them. Weekly summaries are not sent. A test opens an incident and closes it at once, which can still notify whoever is on call. If you pause or delete a site, job or channel, change its rules or replace the key during an outage, no recovery is sent, so resolve the incident in PagerDuty.
 
 Webhooks receive a JSON `POST` with `id`, `kind` (`down`, `recovery`, `reminder`, `slow`, `certificate`, `domain`, `dns`, `summary` or `test`), `name`, `url`, `message` and `occurredAt`. Answer with any 2xx status; 429, 5xx and timeouts are retried. A retry can repeat an alert, so use `id` to ignore duplicates. With a signing secret, compare `x-beacon-signature` with `sha256=` plus the hex HMAC-SHA256 of `<x-beacon-timestamp>.<raw body>`, and reject old timestamps.
 
@@ -171,4 +176,4 @@ The same steps run in GitHub Actions. Integration tests apply the real migration
 
 ## Security notes
 
-Beacon rejects localhost and literal private-network URLs, strips URL credentials, follows only bounded same-origin discovery redirects, and limits response inspection to 1 MB. API and journey credentials and webhook URLs are encrypted with `ENCRYPTION_KEY` before entering D1. Only sandbox-confirmed mutating checks and sandbox-host browser journeys are accepted. Sessions use `SameSite=Strict`, HTTP-only cookies, signed expiry data, and same-origin mutation checks. Failed logins are limited to 10 per client address in 15 minutes. Credentials are never forwarded when a check is redirected to another origin, and must be entered again when a test is moved to one. Team passwords are stored as salted PBKDF2 hashes and API keys as SHA-256 hashes. View-only accounts are refused every change by the Worker, not just by the interface, and do not see heartbeat addresses. Backup credentials are encrypted with AES-GCM under a key derived from the passphrase, so choose a long one. Heartbeat addresses are public by design: they contain a random 192-bit token and can only record a ping.
+Beacon rejects localhost and literal private-network URLs, strips URL credentials, follows only bounded same-origin discovery redirects, and limits response inspection to 1 MB. API and journey credentials and the addresses, tokens and keys of alert channels are encrypted with `ENCRYPTION_KEY` before entering D1. Only sandbox-confirmed mutating checks and sandbox-host browser journeys are accepted. Sessions use `SameSite=Strict`, HTTP-only cookies, signed expiry data, and same-origin mutation checks. Failed logins are limited to 10 per client address in 15 minutes. Credentials are never forwarded when a check is redirected to another origin, and must be entered again when a test is moved to one. Team passwords are stored as salted PBKDF2 hashes and API keys as SHA-256 hashes. View-only accounts are refused every change by the Worker, not just by the interface, and do not see heartbeat addresses. Backup credentials are encrypted with AES-GCM under a key derived from the passphrase, so choose a long one. Heartbeat addresses are public by design: they contain a random 192-bit token and can only record a ping.

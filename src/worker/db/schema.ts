@@ -294,10 +294,10 @@ export const journeyResults = sqliteTable(
   ],
 );
 
-/** Slack, Discord and webhook destinations. The envelope holds the encrypted webhook URL. */
+/** Where alerts go besides email. The envelope holds the encrypted address, key or token. */
 export const alertChannels = sqliteTable("alert_channels", {
   id: integer("id").primaryKey({ autoIncrement: true }),
-  kind: text("kind", { enum: ["slack", "discord", "webhook"] }).notNull(),
+  kind: text("kind", { enum: ["slack", "discord", "teams", "telegram", "pagerduty", "ntfy", "webhook"] }).notNull(),
   name: text("name").notNull(),
   host: text("host").notNull(),
   enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),

@@ -114,7 +114,7 @@ export interface StatusPageData {
 
 export interface AlertChannel {
   id: number;
-  kind: "slack" | "discord" | "webhook";
+  kind: "slack" | "discord" | "teams" | "telegram" | "pagerduty" | "ntfy" | "webhook";
   name: string;
   host: string;
   enabled: boolean;

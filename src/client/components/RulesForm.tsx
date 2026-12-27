@@ -9,6 +9,8 @@ import { TimeZoneSelect } from "./TimeZoneSelect";
 interface RulesFormProps {
   name: string;
   rules?: AlertRules;
+  /** False for destinations that never receive the weekly summary. */
+  offersSummary?: boolean;
   sites: Array<{ id: number; name: string }>;
   busy: boolean;
   error?: string;
@@ -16,7 +18,7 @@ interface RulesFormProps {
   onCancel(): void;
 }
 
-export function RulesForm({ name, rules = EVERYTHING, sites, busy, error, onSave, onCancel }: RulesFormProps) {
+export function RulesForm({ name, rules = EVERYTHING, offersSummary = true, sites, busy, error, onSave, onCancel }: RulesFormProps) {
   const [value, setValue] = useState(rules);
   const quiet = value.quiet;
 
@@ -33,7 +35,7 @@ export function RulesForm({ name, rules = EVERYTHING, sites, busy, error, onSave
       </select></label>
       {value.siteIds !== null && <SitePicker legend="Send alerts about" sites={sites} selected={value.siteIds} onChange={(siteIds) => setValue({ ...value, siteIds })} />}
       <label className="option"><input type="checkbox" checked={value.jobs} onChange={(event) => setValue({ ...value, jobs: event.target.checked })} />Missed and failed jobs</label>
-      <label className="option"><input type="checkbox" checked={value.summary} onChange={(event) => setValue({ ...value, summary: event.target.checked })} />Weekly summary</label>
+      {offersSummary && <label className="option"><input type="checkbox" checked={value.summary} onChange={(event) => setValue({ ...value, summary: event.target.checked })} />Weekly summary</label>}
       <label className="option"><input type="checkbox" checked={quiet !== null} onChange={(event) => setValue({ ...value, quiet: event.target.checked ? { start: "22:00", end: "07:00", timeZone: localTimeZone } : null })} />Quiet hours</label>
       {quiet && (
         <>

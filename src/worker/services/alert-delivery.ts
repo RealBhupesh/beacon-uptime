@@ -6,6 +6,7 @@ import { decryptSecretJson, importEncryptionKey, type SecretEnvelope } from "../
 import { isQuiet } from "../domain/schedule";
 import { parseRules } from "../domain/settings";
 import type { Env } from "../types";
+import { pageSubject } from "../domain/pagerduty";
 import { ChannelSender } from "./channel-sender";
 import { NotificationService, type AlertTransport } from "./notification-service";
 import { ResendMailer } from "./resend-mailer";
@@ -29,14 +30,15 @@ export async function sendToChannel(
   channel: Channel,
   event: AlertEvent,
   idempotencyKey: string,
+  dedupKey?: string,
 ): Promise<SendResult> {
   let result: SendResult;
   try {
     const key = await importEncryptionKey(env.ENCRYPTION_KEY ?? "");
     const target = await decryptSecretJson<ChannelTarget>(JSON.parse(channel.envelopeJson) as SecretEnvelope, key);
-    result = await new ChannelSender(channel.kind, target).send({ event }, { idempotencyKey });
+    result = await new ChannelSender(channel.kind, target).send({ event }, { idempotencyKey, dedupKey });
   } catch {
-    result = { ok: false, status: 400, error: "its webhook URL cannot be decrypted. Check ENCRYPTION_KEY or enter the URL again" };
+    result = { ok: false, status: 400, error: "its saved address or key cannot be decrypted. Check ENCRYPTION_KEY or enter it again" };
   }
   await repository.updateAlertChannel(
     channel.id,
@@ -101,12 +103,26 @@ async function deliverQueue(
   checkedAt: Date,
   hasChannels: boolean,
 ): Promise<void> {
+  // Several Beacons may share one PagerDuty service, and their sites have the same ids.
+  const workspace = channel?.kind === "pagerduty" ? await new SettingsStore(env.DB).workspaceId() : null;
+  const dedupKeys = new Map<string, string>();
   const transport: AlertTransport = channel
-    ? { send: (payload, { idempotencyKey }) => sendToChannel(env, repository, channel, payload.event!, idempotencyKey) }
+    ? {
+        send: (payload, { idempotencyKey }) =>
+          sendToChannel(env, repository, channel, payload.event!, idempotencyKey, dedupKeys.get(idempotencyKey)),
+      }
     : createMailer(env);
   const service = new NotificationService(repository, transport);
   const warningKind = channel ? channelWarningKind(channel.id) : "alert_delivery";
   for (const notification of queue) {
+    if (workspace) {
+      const subject = pageSubject(notification);
+      if (!subject || (await repository.isOvertaken(notification, subject))) {
+        await repository.updateNotification(notification.id, { status: "failed", nextAttemptAt: null, lastError: "Overtaken by a later change" });
+        continue;
+      }
+      dedupKeys.set(notification.idempotencyKey, `beacon_${workspace}_${subject}`);
+    }
     const status = await service.deliver(notification);
     // The destination is unavailable; leave the rest for the next minute instead of timing out on each.
     if (status === "retry") return;

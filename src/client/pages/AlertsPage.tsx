@@ -1,20 +1,18 @@
-import { describeRules } from "../lib/rules";
+import { describeRules, EVERYTHING } from "../lib/rules";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { formatDistanceToNow } from "date-fns";
 import { BellRing, ListFilter, Pause, Pencil, Play, Plus, Save, Send, Trash2 } from "lucide-react";
 import { useRef, useState, type FormEvent } from "react";
 import { AlertSettingsForm } from "../components/AlertSettingsForm";
+import { ChannelFields, type ChannelValues } from "../components/ChannelFields";
 import { RulesForm } from "../components/RulesForm";
 import { WorkspaceHeader } from "../components/WorkspaceHeader";
 import { api, type AlertChannel, type AlertRules, type DashboardData } from "../lib/api";
+import { channelKinds, type ChannelKind } from "../lib/channel-kinds";
 
-const kinds = {
-  slack: { label: "Slack", placeholder: "https://hooks.slack.com/services/…", help: "In Slack, create an app with an incoming webhook for the channel you want." },
-  discord: { label: "Discord", placeholder: "https://discord.com/api/webhooks/…", help: "In Discord, open the channel's settings, then Integrations and Webhooks." },
-  webhook: { label: "Webhook", placeholder: "https://example.com/beacon", help: "Beacon sends a JSON POST request for every alert." },
-};
-
-const emptyForm = { id: null as number | null, kind: "slack" as AlertChannel["kind"], name: "", url: "", secret: "" };
+const emptyValues: ChannelValues = { url: "", secret: "", chatId: "", region: "us" };
+const emptyForm = { id: null as number | null, kind: "slack" as ChannelKind, name: "", ...emptyValues };
+const regionOf = (channel?: AlertChannel) => (channel?.host === "events.eu.pagerduty.com" ? "eu" : "us");
 
 export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
   const queryClient = useQueryClient();
@@ -36,7 +34,9 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
           kind: form.kind,
           name: form.name,
           url: form.url || undefined,
-          secret: form.kind === "webhook" && form.secret ? form.secret : undefined,
+          secret: form.secret || undefined,
+          chatId: form.chatId || undefined,
+          region: form.kind === "pagerduty" && (form.secret || regionChanged) ? form.region : undefined,
         }),
       }),
     onSuccess: async () => {
@@ -73,12 +73,13 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
 
   const list = channels.data?.channels ?? [];
   const editing = form.id !== null;
+  const regionChanged = editing && form.kind === "pagerduty" && form.region !== regionOf(list.find((channel) => channel.id === form.id));
   const error = channels.error ?? test.error ?? toggle.error ?? remove.error;
   const emailOn = dashboard.data?.system.emailConfigured;
 
   function edit(channel: AlertChannel) {
     save.reset();
-    setForm({ ...emptyForm, id: channel.id, kind: channel.kind, name: channel.name });
+    setForm({ ...emptyForm, id: channel.id, kind: channel.kind, name: channel.name, region: regionOf(channel) });
     formElement.current?.scrollIntoView({ block: "center" });
   }
 
@@ -88,11 +89,12 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
       setRulesFor(rulesFor === target ? null : target);
     }}><ListFilter size={14} /></button>
   );
-  const rulesEditor = (target: number | "email", name: string, rules?: AlertRules) =>
+  const rulesEditor = (target: number | "email", name: string, rules?: AlertRules, offersSummary = true) =>
     rulesFor === target && (
       <RulesForm
         name={name}
         rules={rules}
+        offersSummary={offersSummary}
         sites={dashboard.data?.sites ?? []}
         busy={saveRules.isPending}
         error={saveRules.error?.message}
@@ -124,17 +126,12 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
             <p className="eyebrow">{editing ? "Edit channel" : "New channel"}</p>
             <h2>{editing ? "Change this channel." : "Add a channel."}</h2>
             {!editing && (
-              <label>Type<select value={form.kind} onChange={(event) => setForm({ ...form, kind: event.target.value as AlertChannel["kind"] })}>
-                {Object.entries(kinds).map(([kind, { label }]) => <option key={kind} value={kind}>{label}</option>)}
+              <label>Type<select value={form.kind} onChange={(event) => setForm({ ...form, ...emptyValues, kind: event.target.value as ChannelKind })}>
+                {Object.entries(channelKinds).map(([kind, { label }]) => <option key={kind} value={kind}>{label}</option>)}
               </select></label>
             )}
             <label>Channel name<input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} required maxLength={80} placeholder="Operations" /></label>
-            <label>Webhook URL<input type="url" value={form.url} onChange={(event) => setForm({ ...form, url: event.target.value })} required={!editing} autoComplete="off" placeholder={editing ? "Leave blank to keep the saved URL" : kinds[form.kind].placeholder} /></label>
-            <p className="panel-copy">{kinds[form.kind].help} The URL is encrypted and not shown again.</p>
-            {form.kind === "webhook" && (
-              <label>Signing secret <span>optional</span><input type="password" value={form.secret} onChange={(event) => setForm({ ...form, secret: event.target.value })} maxLength={256} autoComplete="new-password" /></label>
-            )}
-            {form.kind === "webhook" && editing && <p className="panel-copy">Entering a new URL also replaces the signing secret.</p>}
+            <ChannelFields kind={form.kind} values={form} editing={editing} regionChanged={regionChanged} onChange={(change) => setForm({ ...form, ...change })} />
             {save.error && <p className="form-error" role="alert">{save.error.message}</p>}
             <div className="builder-actions">
               <button className="button button-primary" disabled={save.isPending}>{editing ? <Save size={15} /> : <Plus size={15} />} {editing ? "Save changes" : "Add channel"}</button>
@@ -159,11 +156,11 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
               {list.map((channel) => (
                 <article className="saved-request" key={channel.id}>
                   <div>
-                    <span className="method-chip">{kinds[channel.kind].label}</span><strong>{channel.name}</strong>
+                    <span className="method-chip">{channelKinds[channel.kind].label}</span><strong>{channel.name}</strong>
                     <code>{channel.host}{channel.lastDeliveredAt ? ` · delivered ${formatDistanceToNow(new Date(channel.lastDeliveredAt), { addSuffix: true })}` : " · nothing sent yet"}</code>
                   </div>
                   <span className={`status-pill status-${!channel.enabled ? "paused" : channel.lastError ? "down" : "healthy"}`}>{!channel.enabled ? "Paused" : channel.lastError ? "Failing" : "On"}</span>
-                  <p className="rules-line">{describeRules(channel.rules)}</p>
+                  <p className="rules-line">{describeRules(channel.kind === "pagerduty" ? { ...EVERYTHING, ...channel.rules, summary: false } : channel.rules)}</p>
                   {channel.lastError && <p className="form-error saved-message">{channel.lastError}</p>}
                   <div className="saved-actions">
                     <button className="button button-secondary" onClick={() => test.mutate(channel.id)} disabled={test.isPending}><Send size={14} /> {test.isPending && test.variables === channel.id ? "Sending…" : "Send test"}</button>
@@ -172,7 +169,7 @@ export function AlertsPage({ onLogout }: { onLogout(): Promise<void> }) {
                     <button className="icon-button" onClick={() => toggle.mutate({ id: channel.id, enabled: !channel.enabled })} aria-label={`${channel.enabled ? "Pause" : "Resume"} ${channel.name}`}>{channel.enabled ? <Pause size={14} /> : <Play size={14} />}</button>
                     <button className="icon-button icon-danger" onClick={() => window.confirm(`Delete ${channel.name}? It will stop receiving alerts.`) && remove.mutate(channel.id)} aria-label={`Delete ${channel.name}`}><Trash2 size={14} /></button>
                   </div>
-                  {rulesEditor(channel.id, channel.name, channel.rules)}
+                  {rulesEditor(channel.id, channel.name, channel.rules, channel.kind !== "pagerduty")}
                 </article>
               ))}
             </div>
