@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { AppContext } from "../context";
 import { AccessStore } from "../db/access-store";
+import { accountOf, TwoFactorStore } from "../db/two-factor-store";
 import { apiKeySchema, createApiKey, hashApiKey, userSchema, userUpdateSchema } from "../domain/access";
 import { createPasswordHash } from "../domain/auth";
 import { parseInput } from "../domain/settings";
@@ -11,7 +12,16 @@ export function createAccessRoutes() {
   const routes = new Hono<AppContext>();
   const store = (context: { env: AppContext["Bindings"] }) => new AccessStore(context.env.DB);
 
-  routes.get("/users", async (context) => context.json({ users: await store(context).listUsers() }));
+  routes.get("/users", async (context) => {
+    const [users, protectedAccounts] = await Promise.all([
+      store(context).listUsers(),
+      new TwoFactorStore(context.env.DB).enabledAccounts(),
+    ]);
+    return context.json({
+      users: users.map((user) => ({ ...user, twoFactor: protectedAccounts.has(accountOf(user.id)) })),
+      owner: { twoFactor: protectedAccounts.has("owner") },
+    });
+  });
 
   routes.post("/users", async (context) => {
     const { password, ...input } = parseInput(userSchema, await context.req.json());
@@ -42,6 +52,22 @@ export function createAccessRoutes() {
       return context.json({ error: "You cannot delete your own account" }, 400);
     }
     await store(context).deleteUser(id);
+    return context.body(null, 204);
+  });
+
+  /** For someone who lost their phone. The owner has no entry here, so nobody can do this to the owner remotely. */
+  routes.delete("/users/:id/two-factor", async (context) => {
+    const id = parseId(context.req.param("id"));
+    if (context.var.principal.kind === "user" && context.var.principal.id === id) {
+      return context.json({ error: "Turn off your own two-factor sign-in under Settings, with your password and a code" }, 400);
+    }
+    if (!(await store(context).getUser(id))) return context.json({ error: "Team member not found" }, 404);
+    const factors = new TwoFactorStore(context.env.DB);
+    const account = accountOf(id);
+    await factors.remove(account);
+    await context.var.repository.clearLoginAttempts(`code:${account}`);
+    // The lost phone may still be signed in.
+    await factors.revokeSessions(account);
     return context.body(null, 204);
   });
 

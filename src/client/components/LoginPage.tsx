@@ -2,12 +2,14 @@ import { Activity, ArrowRight, LockKeyhole, ShieldCheck } from "lucide-react";
 import { useState, type FormEvent } from "react";
 
 interface LoginPageProps {
-  onLogin(password: string, username: string): Promise<void>;
+  /** Answers codeRequired when the password is right and only the second factor is missing. */
+  onLogin(password: string, username: string, code?: string): Promise<{ codeRequired?: boolean } | void>;
 }
 
 export function LoginPage({ onLogin }: LoginPageProps) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [code, setCode] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -16,7 +18,8 @@ export function LoginPage({ onLogin }: LoginPageProps) {
     setBusy(true);
     setError("");
     try {
-      await onLogin(password, username.trim());
+      const result = await (code === null ? onLogin(password, username.trim()) : onLogin(password, username.trim(), code.trim()));
+      if (result?.codeRequired) setCode("");
     } catch (loginError) {
       setError(loginError instanceof Error ? loginError.message : "Unable to sign in");
     } finally {
@@ -49,6 +52,7 @@ export function LoginPage({ onLogin }: LoginPageProps) {
         <div className="login-card">
           <span className="login-icon"><LockKeyhole size={21} /></span>
           <p className="eyebrow">Secure workspace</p>
+          {code === null ? <>
           <h2>Welcome back</h2>
           <p>Team members sign in with their username. The owner needs only the password.</p>
           <form onSubmit={submit}>
@@ -76,6 +80,34 @@ export function LoginPage({ onLogin }: LoginPageProps) {
               {busy ? "Authenticating..." : "Enter control room"} <ArrowRight size={17} />
             </button>
           </form>
+          </> : <>
+            <h2>Enter your code</h2>
+            <p>Open your authenticator app and enter the 6 digits it shows for Beacon. If you do not have your phone, use one of your recovery codes.</p>
+            <form onSubmit={submit}>
+              <label htmlFor="code">Sign-in code</label>
+              <input
+                key="code"
+                id="code"
+                autoComplete="one-time-code"
+                autoCapitalize="none"
+                spellCheck={false}
+                maxLength={40}
+                value={code}
+                onChange={(event) => setCode(event.target.value)}
+                required
+                autoFocus
+              />
+              {error && <p className="form-error" role="alert">{error}</p>}
+              <button className="button button-primary button-wide" disabled={busy}>
+                {busy ? "Checking..." : "Sign in"} <ArrowRight size={17} />
+              </button>
+              <button type="button" className="button button-secondary button-wide" onClick={() => {
+                setCode(null);
+                setPassword("");
+                setError("");
+              }}>Start again</button>
+            </form>
+          </>}
         </div>
       </section>
     </main>

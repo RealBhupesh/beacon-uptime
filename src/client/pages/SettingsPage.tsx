@@ -4,6 +4,8 @@ import { ApiKeysPanel } from "../components/ApiKeysPanel";
 import { BackupPanel } from "../components/BackupPanel";
 import { PasswordForm } from "../components/PasswordForm";
 import { TeamPanel } from "../components/TeamPanel";
+import { SessionsPanel } from "../components/SessionsPanel";
+import { TwoFactorPanel } from "../components/TwoFactorPanel";
 import { useSession } from "../lib/session";
 
 export function SettingsPage({ onLogout }: { onLogout(): Promise<void> }) {
@@ -21,6 +23,8 @@ export function SettingsPage({ onLogout }: { onLogout(): Promise<void> }) {
         </section>
         <div className="settings-stack">
           {kind === "user" && <PasswordForm />}
+          <TwoFactorPanel />
+          <SessionsPanel />
           {canEdit && <><TeamPanel /><ApiKeysPanel /><BackupPanel /><ActivityPanel /></>}
         </div>
       </main>

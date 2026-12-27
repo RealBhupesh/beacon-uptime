@@ -62,9 +62,13 @@ function SessionRouter() {
   if (isUnauthorized(session.error)) {
     return (
       <LoginPage
-        onLogin={async (password, username) => {
-          await api("/api/auth/login", { method: "POST", body: JSON.stringify({ password, username: username || undefined }) });
-          await client.invalidateQueries({ queryKey: ["session"] });
+        onLogin={async (password, username, code) => {
+          const result = await api<{ codeRequired?: boolean }>("/api/auth/login", {
+            method: "POST",
+            body: JSON.stringify({ password, username: username || undefined, code }),
+          });
+          if (!result.codeRequired) await client.invalidateQueries({ queryKey: ["session"] });
+          return result;
         }}
       />
     );
