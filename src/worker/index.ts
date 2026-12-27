@@ -8,10 +8,13 @@ import { createSessionToken, verifyPassword, verifySessionToken } from "./domain
 import { authConfigProblems, emailConfigured, encryptionConfigured, sessionSigningKey } from "./domain/config";
 import { LimitError } from "./domain/errors";
 import { isAllowedMutationOrigin } from "./domain/security";
+import { createChannelsRoutes } from "./routes/channels";
 import { createChecksRoutes } from "./routes/checks";
+import { createHeartbeatsRoutes, createPingRoutes } from "./routes/heartbeats";
 import { createJourneysRoutes } from "./routes/journeys";
 import { createSitesRoutes } from "./routes/sites";
-import { createMailer, runQueueBatch, runScheduled } from "./scheduled";
+import { runQueueBatch, runScheduled } from "./scheduled";
+import { sendTestAlert } from "./services/alert-delivery";
 import type { MonitorQueueMessage } from "./services/scheduler";
 import type { Env } from "./types";
 
@@ -33,6 +36,13 @@ app.onError((error, context) => {
   });
   return context.json({ error: "Something went wrong. Check the Worker logs for details." }, 500);
 });
+
+// Registered before the size and origin rules: a job posting its whole log must still count as alive.
+app.use("/api/ping/*", async (context, next) => {
+  context.set("repository", new D1Repository(context.env.DB));
+  return next();
+});
+app.route("/api/ping", createPingRoutes());
 
 app.use("/api/*", secureHeaders({ xFrameOptions: "DENY", referrerPolicy: "no-referrer" }));
 app.use(
@@ -121,12 +131,16 @@ app.post("/api/auth/logout", (context) => {
 app.route("/api/sites", createSitesRoutes());
 app.route("/api/sites/:siteId/checks", createChecksRoutes());
 app.route("/api/sites/:siteId/journeys", createJourneysRoutes());
+app.route("/api/channels", createChannelsRoutes());
+app.route("/api/heartbeats", createHeartbeatsRoutes());
 
 app.get("/api/dashboard", async (context) => {
-  const [sites, lastRunAt, warnings] = await Promise.all([
+  const [sites, lastRunAt, warnings, channels, heartbeats] = await Promise.all([
     context.var.repository.listSites() as Promise<Array<Record<string, unknown>>>,
     context.var.repository.getHeartbeat(),
     context.var.repository.listGlobalWarnings(),
+    context.var.repository.listAlertChannels(),
+    context.var.repository.listEnabledHeartbeats(),
   ]);
   const active = sites.filter((site) => site.enabled);
   const latencies = active
@@ -147,6 +161,8 @@ app.get("/api/dashboard", async (context) => {
       lastRunAt,
       schedulerHealthy: lastRunAt !== null && Date.now() - new Date(lastRunAt).getTime() < HEARTBEAT_STALE_MS,
       emailConfigured: emailConfigured(context.env),
+      alertChannels: channels.filter((channel) => channel.enabled).length,
+      lateHeartbeats: heartbeats.filter((entry) => entry.currentStatus === "down").map((entry) => entry.name),
       encryptionConfigured: encryptionConfigured(context.env),
       warnings: warnings.map(({ id, kind, message, occurredAt }) => ({ id, kind, message, occurredAt })),
     },
@@ -154,19 +170,17 @@ app.get("/api/dashboard", async (context) => {
 });
 
 app.post("/api/notifications/test", async (context) => {
-  if (!emailConfigured(context.env)) {
-    return context.json({ error: "Set RESEND_API_KEY, ALERT_EMAIL and ALERT_FROM to enable email alerts" }, 400);
+  const results = await sendTestAlert(context.env, context.var.repository);
+  if (results.length === 0) {
+    return context.json({ error: "Alerts have nowhere to go. Add a channel on the Alerts page or set up email" }, 400);
   }
-  const result = await createMailer(context.env).send(
-    {
-      subject: "Beacon test alert",
-      text: `Email alerts are working.\n\n${new Date().toISOString()}`,
-    },
-    { idempotencyKey: `test_${crypto.randomUUID()}` },
-  );
-  return result.ok
-    ? context.json({ delivered: true })
-    : context.json({ error: `Email provider refused the message: ${result.error ?? result.status}` }, 502);
+  const failed = results.filter((result) => !result.ok);
+  return failed.length === 0
+    ? context.json({ delivered: results.map((result) => result.name) })
+    : context.json(
+        { error: failed.map((result) => `${result.name} did not accept the message: ${result.error ?? result.status}`).join(". ") },
+        502,
+      );
 });
 
 app.all("/api/*", (context) => context.json({ error: "Not found" }, 404));

@@ -1,3 +1,5 @@
+import type { AlertEvent } from "../domain/alert-channels";
+
 export type NotificationKind = "down" | "recovery" | "certificate";
 
 export interface NotificationPayload {
@@ -44,9 +46,16 @@ export interface NotificationRepository {
   ): Promise<void>;
 }
 
-export interface EmailTransport {
+export interface AlertPayload {
+  subject: string;
+  text: string;
+  /** Missing only on email alerts queued before channels existed. */
+  event?: AlertEvent;
+}
+
+export interface AlertTransport {
   send(
-    payload: { subject: string; text: string },
+    payload: AlertPayload,
     options: { idempotencyKey: string },
   ): Promise<{ ok: boolean; status: number; error?: string }>;
 }
@@ -68,7 +77,7 @@ export function notificationIdempotencyKey(
 export class NotificationService {
   constructor(
     private readonly repository: NotificationRepository,
-    private readonly transport: EmailTransport,
+    private readonly transport: AlertTransport,
   ) {}
 
   async createAndDeliver(payload: NotificationPayload): Promise<void> {
@@ -94,9 +103,9 @@ export class NotificationService {
 
   /** Returns the final status so callers can surface permanent failures. */
   async deliver(record: NotificationRecord): Promise<"sent" | "retry" | "failed"> {
-    let response: Awaited<ReturnType<EmailTransport["send"]>>;
+    let response: Awaited<ReturnType<AlertTransport["send"]>>;
     try {
-      const payload = JSON.parse(record.payloadJson) as { subject: string; text: string };
+      const payload = JSON.parse(record.payloadJson) as AlertPayload;
       response = await this.transport.send(payload, { idempotencyKey: record.idempotencyKey });
     } catch (error) {
       response = { ok: false, status: 503, error: error instanceof Error ? error.message : "Delivery failed" };
@@ -119,7 +128,7 @@ export class NotificationService {
       nextAttemptAt: retryable
         ? new Date(Date.now() + Math.min(60, 2 ** (attempts - 1)) * 60_000).toISOString()
         : null,
-      lastError: (response.error ?? `Email provider returned HTTP ${response.status}`).slice(0, 1000),
+      lastError: (response.error ?? `The provider returned HTTP ${response.status}`).slice(0, 1000),
     });
     return retryable ? "retry" : "failed";
   }

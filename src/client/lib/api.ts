@@ -28,9 +28,33 @@ export interface DashboardData {
     lastRunAt: string | null;
     schedulerHealthy: boolean;
     emailConfigured: boolean;
+    alertChannels: number;
+    lateHeartbeats: string[];
     encryptionConfigured: boolean;
     warnings: Array<{ id: number; kind: string; message: string; occurredAt: string }>;
   };
+}
+
+export interface AlertChannel {
+  id: number;
+  kind: "slack" | "discord" | "webhook";
+  name: string;
+  host: string;
+  enabled: boolean;
+  lastDeliveredAt: string | null;
+  lastError: string | null;
+}
+
+export interface Heartbeat {
+  id: number;
+  name: string;
+  token: string;
+  periodSeconds: number;
+  graceSeconds: number;
+  enabled: boolean;
+  currentStatus: HealthState;
+  lastPingAt: string | null;
+  events: Array<{ kind: "missed" | "failed" | "recovered"; occurredAt: string; message: string }>;
 }
 
 export interface SiteInput {
@@ -66,6 +90,11 @@ export interface SiteDetailData {
     lastCheckedAt: string | null;
     lastLatencyMs: number | null;
     lastReason: string | null;
+    headersJson: string;
+    body: string | null;
+    bodyType: string | null;
+    assertionsJson: string;
+    credentialsConfigured: boolean;
     discoverySource: string | null;
     confidence: number | null;
   }>;

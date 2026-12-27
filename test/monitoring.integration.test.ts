@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { D1Repository } from "../src/worker/db/repository";
 import { encryptSecretJson, importEncryptionKey } from "../src/worker/domain/crypto";
+import { evaluateHeartbeat } from "../src/worker/domain/heartbeats";
 import { runScheduled } from "../src/worker/scheduled";
 import { executeDueChecks } from "../src/worker/services/check-executor";
 import type { Env } from "../src/worker/types";
@@ -18,7 +19,7 @@ beforeAll(async () => {
 });
 afterAll(() => dispose());
 beforeEach(async () => {
-  for (const table of ["notifications", "operational_warnings", "sites", "leases", "system_state"]) {
+  for (const table of ["notifications", "operational_warnings", "sites", "leases", "system_state", "alert_channels", "heartbeats"]) {
     await database.prepare(`DELETE FROM ${table}`).run();
   }
 });
@@ -191,6 +192,74 @@ describe("full cron run", () => {
     vi.useRealTimers();
     expect(await rows("SELECT status FROM notifications")).toEqual([{ status: "failed" }]);
     expect(await repository.listGlobalWarnings()).toEqual([expect.objectContaining({ kind: "alert_delivery" })]);
+  });
+});
+
+describe("alert channels and heartbeats", () => {
+  const encryptionKey = "k".repeat(32);
+  const env = () => ({ DB: database, ENCRYPTION_KEY: encryptionKey }) as Env;
+  const channel = async (name: string, url: string) => {
+    const envelope = await encryptSecretJson({ url, secret: null }, await importEncryptionKey(encryptionKey));
+    return repository.createAlertChannel({ kind: "webhook", name, host: new URL(url).host, envelopeJson: JSON.stringify(envelope) });
+  };
+  const heartbeat = async (pingedAt: string) => {
+    const row = await repository.createHeartbeat({ name: "Backup", token: "t", periodSeconds: 60, graceSeconds: 60 });
+    await database.prepare("UPDATE heartbeats SET current_status = 'healthy', last_ping_at = ?1, watched_since = ?1").bind(pingedAt).run();
+    return row;
+  };
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+
+  it("delivers a missed heartbeat to every channel, even when one of them is broken", async () => {
+    const broken = await channel("Broken", "https://broken.example/hook");
+    await channel("Working", "https://working.example/hook");
+    await heartbeat(ago(10));
+    const received: Array<{ kind: string; name: string }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string, init: RequestInit) => {
+      if (input.includes("broken")) return down();
+      received.push(JSON.parse(String(init.body)));
+      return up();
+    }));
+    await runScheduled(env(), Date.now());
+    await runScheduled(env(), Date.now() + 60_000);
+    expect(received).toEqual([expect.objectContaining({ kind: "down", name: "Backup" })]);
+    expect(await rows("SELECT channel_id IS NULL AS email, status FROM notifications ORDER BY id")).toEqual([
+      { email: 1, status: "failed" }, { email: 0, status: "retry" }, { email: 0, status: "sent" },
+    ]);
+    // Email was never set up, which is fine while a channel exists.
+    expect(await repository.listGlobalWarnings()).toEqual([]);
+    expect((await repository.getAlertChannel(broken.id))?.lastError).toContain("HTTP 503");
+
+    await repository.updateAlertChannel(broken.id, { enabled: false });
+    await repository.updateAlertChannel(broken.id, { enabled: true });
+    expect(await rows("SELECT id FROM notifications WHERE status IN ('retry', 'pending')")).toEqual([]);
+  });
+
+  it("warns when a channel rejects an alert for good", async () => {
+    await channel("Gone", "https://gone.example/hook");
+    await heartbeat(ago(10));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("no", { status: 410 })));
+    await runScheduled(env(), Date.now());
+    expect((await repository.listGlobalWarnings()).map((warning) => warning.message)).toEqual([expect.stringContaining("Gone")]);
+  });
+
+  it("discards a decision that a ping has overtaken", async () => {
+    await heartbeat(ago(10));
+    const [stale] = await repository.listEnabledHeartbeats();
+    await repository.pingHeartbeat("t", false, new Date().toISOString());
+    await repository.transitionHeartbeat(stale, evaluateHeartbeat(stale, new Date())!);
+    expect(await rows("SELECT id FROM notifications")).toEqual([]);
+    expect(await rows("SELECT id FROM heartbeat_events")).toEqual([]);
+    expect(await rows("SELECT current_status FROM heartbeats")).toEqual([{ current_status: "healthy" }]);
+  });
+
+  it("limits each destination separately so a backlog cannot starve the others", async () => {
+    const { id } = await channel("Slow", "https://slow.example/hook");
+    const insert = "INSERT INTO notifications (channel_id, kind, idempotency_key, status, payload_json, created_at) VALUES";
+    await database.batch(Array.from({ length: 15 }, (_, index) => database.prepare(`${insert} (${id}, 'down', 'c${index}', 'pending', '{}', '')`)));
+    await database.prepare(`${insert} (NULL, 'down', 'mail', 'pending', '{}', '')`).run();
+    const due = await repository.listDueNotifications(new Date().toISOString());
+    expect(due.filter((entry) => entry.channelId === id)).toHaveLength(10);
+    expect(due.filter((entry) => entry.channelId === null)).toHaveLength(1);
   });
 });
 

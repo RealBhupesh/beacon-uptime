@@ -1,29 +1,10 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { formatDistanceToNow } from "date-fns";
-import { Footprints, Pause, Play, Plus, Send, Trash2 } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { Footprints, Pause, Pencil, Play, Plus, Send, Trash2 } from "lucide-react";
+import { useRef, useState, type FormEvent } from "react";
 import { api, type SiteDetailData } from "../lib/api";
+import { emptyStep, journeyToSteps, stepsToPayload, type DraftStep } from "../lib/journey-form";
 import { StatusPill } from "./StatusPill";
-
-type DraftStep = {
-  type: string;
-  value: string;
-  locatorStrategy: string;
-  locatorValue: string;
-  locatorName: string;
-  secret: boolean;
-  secretValue: string;
-};
-
-const emptyStep = (): DraftStep => ({
-  type: "navigate",
-  value: "https://",
-  locatorStrategy: "label",
-  locatorValue: "",
-  locatorName: "",
-  secret: false,
-  secretValue: "",
-});
 
 interface JourneysTabProps {
   siteId: number;
@@ -33,35 +14,29 @@ interface JourneysTabProps {
 
 export function JourneysTab({ siteId, journeys, sandboxHosts }: JourneysTabProps) {
   const queryClient = useQueryClient();
+  const formElement = useRef<HTMLFormElement>(null);
+  const [editing, setEditing] = useState<SiteDetailData["journeys"][number] | null>(null);
   const [name, setName] = useState("");
   const [steps, setSteps] = useState<DraftStep[]>([emptyStep()]);
 
   const refresh = () => queryClient.invalidateQueries();
 
-  const create = useMutation({
-    mutationFn: () => {
-      const secrets: Record<string, string> = {};
-      const payloadSteps = steps.map((step, index) => {
-        const locator = { strategy: step.locatorStrategy, value: step.locatorValue, ...(step.locatorName ? { name: step.locatorName } : {}) };
-        if (step.type === "navigate") return { type: "navigate", url: step.value };
-        if (step.type === "click" || step.type === "waitFor" || step.type === "assertVisible") return { type: step.type, locator };
-        if (step.type === "fill") {
-          if (step.secret) {
-            const secretKey = `step_${index}`;
-            secrets[secretKey] = step.secretValue;
-            return { type: "fill", locator, secretKey };
-          }
-          return { type: "fill", locator, value: step.value };
-        }
-        if (step.type === "select") return { type: "select", locator, value: step.value };
-        return { type: step.type, value: step.value };
-      });
-      return api(`/api/sites/${siteId}/journeys`, {
-        method: "POST",
-        body: JSON.stringify({ name, steps: payloadSteps, secrets }),
-      });
-    },
+  function open(journey: SiteDetailData["journeys"][number] | null) {
+    save.reset();
+    setEditing(journey);
+    setName(journey?.name ?? "");
+    setSteps(journey ? journeyToSteps(journey) : [emptyStep()]);
+    if (journey) formElement.current?.scrollIntoView({ block: "start" });
+  }
+
+  const save = useMutation({
+    mutationFn: () =>
+      api(`/api/sites/${siteId}/journeys${editing ? `/${editing.id}` : ""}`, {
+        method: editing ? "PUT" : "POST",
+        body: JSON.stringify({ name, ...stepsToPayload(steps) }),
+      }),
     onSuccess: async () => {
+      setEditing(null);
       setName("");
       setSteps([emptyStep()]);
       await refresh();
@@ -78,7 +53,10 @@ export function JourneysTab({ siteId, journeys, sandboxHosts }: JourneysTabProps
   });
   const remove = useMutation({
     mutationFn: (id: number) => api(`/api/sites/${siteId}/journeys/${id}`, { method: "DELETE" }),
-    onSuccess: refresh,
+    onSuccess: async (_result, id) => {
+      if (editing?.id === id) open(null);
+      await refresh();
+    },
   });
   const error = test.error ?? toggle.error ?? remove.error;
 
@@ -88,7 +66,7 @@ export function JourneysTab({ siteId, journeys, sandboxHosts }: JourneysTabProps
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    create.mutate();
+    save.mutate();
   }
 
   return (
@@ -99,7 +77,8 @@ export function JourneysTab({ siteId, journeys, sandboxHosts }: JourneysTabProps
       </section>
 
       <div className="journey-layout">
-        <form className="builder-panel journey-builder" onSubmit={submit}>
+        <form className="builder-panel journey-builder" onSubmit={submit} ref={formElement}>
+          {editing && <p className="eyebrow">Editing {editing.name}</p>}
           <label>Journey name<input value={name} onChange={(event) => setName(event.target.value)} required placeholder="Guest checkout" /></label>
           <p className="sandbox-line">Allowed hosts: {sandboxHosts.length ? sandboxHosts.join(", ") : "Add a sandbox host in Settings first"}</p>
           <div className="step-list">
@@ -113,15 +92,16 @@ export function JourneysTab({ siteId, journeys, sandboxHosts }: JourneysTabProps
                     <div className="form-split"><label>Locator<select value={step.locatorStrategy} onChange={(event) => update(index, { locatorStrategy: event.target.value })}><option value="role">Role</option><option value="label">Label</option><option value="text">Text</option><option value="testId">Test ID</option><option value="css">CSS fallback</option></select></label><label>Locator value<input value={step.locatorValue} onChange={(event) => update(index, { locatorValue: event.target.value })} /></label></div>
                     {step.locatorStrategy === "role" && <label>Accessible name <span>optional</span><input value={step.locatorName} onChange={(event) => update(index, { locatorName: event.target.value })} /></label>}
                   </>}
-                  {["fill", "select", "waitForUrl", "assertText", "assertUrl"].includes(step.type) && <label>{step.type === "fill" && step.secret ? "Secret value" : "Value"}<input type={step.type === "fill" && step.secret ? "password" : "text"} value={step.type === "fill" && step.secret ? step.secretValue : step.value} onChange={(event) => update(index, step.type === "fill" && step.secret ? { secretValue: event.target.value } : { value: event.target.value })} /></label>}
+                  {["fill", "select", "waitForUrl", "assertText", "assertUrl"].includes(step.type) && <label>{step.type === "fill" && step.secret ? "Secret value" : "Value"}<input type={step.type === "fill" && step.secret ? "password" : "text"} placeholder={step.type === "fill" && step.secret && step.savedKey ? "Saved. Leave blank to keep it" : undefined} value={step.type === "fill" && step.secret ? step.secretValue : step.value} onChange={(event) => update(index, step.type === "fill" && step.secret ? { secretValue: event.target.value } : { value: event.target.value })} /></label>}
                   {step.type === "fill" && <label className="check-line compact-check"><input type="checkbox" checked={step.secret} onChange={(event) => update(index, { secret: event.target.checked })} /><span><strong>Encrypt this field</strong><small>Use for test cards, passwords, or tokens.</small></span></label>}
                 </div>
                 {steps.length > 1 && <button type="button" className="icon-button icon-danger" aria-label={`Remove step ${index + 1}`} onClick={() => setSteps((current) => current.filter((_, itemIndex) => itemIndex !== index))}><Trash2 size={14} /></button>}
               </article>
             ))}
           </div>
-          <div className="builder-actions"><button type="button" className="button button-secondary" onClick={() => setSteps((current) => [...current, emptyStep()])}><Plus size={15} /> Add step</button><button className="button button-primary" disabled={create.isPending || sandboxHosts.length === 0}>Save journey</button></div>
-          {create.error && <p className="form-error" role="alert">{create.error.message}</p>}
+          <div className="builder-actions"><button type="button" className="button button-secondary" onClick={() => setSteps((current) => [...current, emptyStep()])}><Plus size={15} /> Add step</button><button className="button button-primary" disabled={save.isPending || sandboxHosts.length === 0}>{editing ? "Save changes" : "Save journey"}</button></div>
+          {editing && <button type="button" className="button button-secondary" onClick={() => open(null)}>Cancel editing</button>}
+          {save.error && <p className="form-error" role="alert">{save.error.message}</p>}
         </form>
 
         <section className="saved-panel">
@@ -135,6 +115,7 @@ export function JourneysTab({ siteId, journeys, sandboxHosts }: JourneysTabProps
                 {journey.currentStatus === "down" && journey.lastMessage && <p className="form-error saved-message">{journey.lastMessage}</p>}
                 <div className="saved-actions">
                   <button className="button button-secondary" onClick={() => test.mutate(journey.id)} disabled={test.isPending}><Send size={14} /> {test.isPending && test.variables === journey.id ? "Running…" : "Test now"}</button>
+                  <button className="icon-button" onClick={() => open(journey)} aria-label={`Edit ${journey.name}`}><Pencil size={14} /></button>
                   <button className="icon-button" onClick={() => toggle.mutate({ id: journey.id, enabled: !journey.enabled })} aria-label={`${journey.enabled ? "Pause" : "Resume"} ${journey.name}`}>{journey.enabled ? <Pause size={14} /> : <Play size={14} />}</button>
                   <button className="icon-button icon-danger" onClick={() => window.confirm(`Delete ${journey.name} and its history?`) && remove.mutate(journey.id)} aria-label={`Delete ${journey.name}`}><Trash2 size={14} /></button>
                 </div>

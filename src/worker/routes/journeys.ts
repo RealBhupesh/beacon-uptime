@@ -32,6 +32,7 @@ export interface JourneysRouteRepository {
     steps: Array<{ position: number; type: string; configJson: string }>,
   ): Promise<void>;
   saveJourneySecret(journeyId: number, envelopeJson: string, keyVersion?: number): Promise<void>;
+  deleteJourneySecret(journeyId: number): Promise<void>;
   getJourney(id: number): Promise<{
     id: number;
     siteId: number;
@@ -78,6 +79,28 @@ async function sealJourneySecrets(env: Env, secrets: Record<string, string>): Pr
   return encryptSecretJson(secrets, await importEncryptionKey(env.ENCRYPTION_KEY!));
 }
 
+async function openJourneySecrets(env: Env, stored: { envelopeJson: string }): Promise<Record<string, string>> {
+  const key = await importEncryptionKey(env.ENCRYPTION_KEY ?? "");
+  return decryptSecretJson(JSON.parse(stored.envelopeJson) as SecretEnvelope, key);
+}
+
+/** Returns exactly the secrets the steps refer to, taking values that were not re-entered from storage. */
+async function resolveSecrets(
+  steps: JourneyStep[],
+  entered: Record<string, string>,
+  loadSaved: () => Promise<Record<string, string>>,
+): Promise<Record<string, string>> {
+  const keys = steps.flatMap((step) => (step.type === "fill" && step.secretKey ? [step.secretKey] : []));
+  const saved = keys.some((key) => !entered[key]) ? await loadSaved() : {};
+  return Object.fromEntries(
+    keys.map((key) => {
+      const value = entered[key] || saved[key];
+      if (!value) throw new Error("Enter a value for every encrypted field");
+      return [key, value];
+    }),
+  );
+}
+
 async function executableJourney(
   repository: JourneysRouteRepository,
   env: Env,
@@ -90,8 +113,7 @@ async function executableJourney(
   let secrets: Record<string, string> = {};
   if (stored) {
     if (!env.ENCRYPTION_KEY) throw new Error("ENCRYPTION_KEY is required to run this journey");
-    const key = await importEncryptionKey(env.ENCRYPTION_KEY);
-    secrets = await decryptSecretJson(JSON.parse(stored.envelopeJson) as SecretEnvelope, key);
+    secrets = await openJourneySecrets(env, stored);
   }
   return {
     id: journey.id,
@@ -115,7 +137,10 @@ export function createJourneysRoutes(dependencies: Dependencies = {}) {
       const siteId = parseId(context.req.param("siteId"));
       const sandboxHosts = await siteSandboxHosts(context.var.repository, siteId);
       const input = validateJourneyInput(await context.req.json(), sandboxHosts);
-      const envelope = await sealJourneySecrets(context.env, input.secrets);
+      const envelope = await sealJourneySecrets(
+        context.env,
+        await resolveSecrets(input.steps, input.secrets, async () => ({})),
+      );
       const now = new Date().toISOString();
       const journey = await context.var.repository.createJourney({
         siteId,
@@ -149,10 +174,23 @@ export function createJourneysRoutes(dependencies: Dependencies = {}) {
         await context.req.json(),
         await siteSandboxHosts(context.var.repository, siteId),
       );
-      const envelope = await sealJourneySecrets(context.env, input.secrets);
-      const journey = await context.var.repository.updateJourney(journeyId, { name: input.name });
-      if (!journey) return context.json({ error: "Journey not found" }, 404);
-      await context.var.repository.replaceJourneySteps(
+      const { repository } = context.var;
+      if ((await repository.getJourney(journeyId))?.siteId !== siteId) {
+        return context.json({ error: "Journey not found" }, 404);
+      }
+      const secrets = await resolveSecrets(input.steps, input.secrets, async () => {
+        const stored = await repository.getJourneySecret(journeyId);
+        if (!stored) return {};
+        try {
+          return await openJourneySecrets(context.env, stored);
+        } catch {
+          throw new Error("The saved secrets cannot be decrypted. Enter every encrypted field again");
+        }
+      });
+      const envelope = await sealJourneySecrets(context.env, secrets);
+      // Secrets go first: steps must never refer to a value that is not stored yet.
+      if (envelope) await repository.saveJourneySecret(journeyId, JSON.stringify(envelope), envelope.version);
+      await repository.replaceJourneySteps(
         journeyId,
         input.steps.map((step, position) => ({
           position,
@@ -160,9 +198,8 @@ export function createJourneysRoutes(dependencies: Dependencies = {}) {
           configJson: JSON.stringify(step),
         })),
       );
-      if (envelope) {
-        await context.var.repository.saveJourneySecret(journeyId, JSON.stringify(envelope), envelope.version);
-      }
+      if (!envelope) await repository.deleteJourneySecret(journeyId);
+      const journey = await repository.updateJourney(journeyId, { name: input.name });
       return context.json({ journey, secretsConfigured: envelope !== null });
     } catch (error) {
       if (error instanceof HTTPException) throw error;
