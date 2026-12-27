@@ -20,6 +20,7 @@ A private uptime monitor for you and your team, built for Cloudflare. Beacon mon
 - Warnings for expiring domains, changed DNS records and sites much slower than their own normal
 - Optional confirmation of an outage from up to three other regions
 - Separate logins with admin and view-only roles, API keys and an activity log
+- Two-factor sign-in with an authenticator app and recovery codes, for the owner and every team member
 - Export and import of the whole setup, with credentials encrypted by a passphrase
 - Password-protected operations dashboard with signed HTTP-only sessions
 - 30-day uptime, latency history, incident ledger, pause/resume, and manual tests
@@ -129,6 +130,26 @@ curl -fsS https://<your-worker>/api/sites \
   -d '{"name":"Shop","primaryUrl":"https://shop.example.com"}'
 ```
 
+### Two-factor sign-in
+
+Everyone, including the owner, can turn it on for themselves under **Settings**: scan the QR code with an authenticator app, type the code it shows, and save the ten recovery codes. From then on Beacon asks for a 6-digit code after the password. Turning it on signs out your other devices.
+
+- It needs `ENCRYPTION_KEY`, because the authenticator secret is stored encrypted. The QR code is drawn in the browser; no other service sees the secret.
+- A code works once, and may be up to 30 seconds early or late. After 10 wrong codes in 24 hours an account accepts only recovery codes for the rest of that time.
+- A recovery code replaces the app once. Turning two-factor sign-in off or creating new recovery codes takes the password and a code of either kind.
+- Admins see who has it on and can reset it for a team member who lost their phone. That also signs the person out, and their password alone is enough until they set it up again.
+- API keys never ask for a code, so treat them like passwords. It is not included in exports.
+
+**Sign out other devices** on the same page ends all other sessions of your own account without changing `SESSION_SECRET`.
+
+**Locked out.** If the phone is gone, or `ENCRYPTION_KEY` was changed and codes can no longer be checked, sign in with a recovery code, turn two-factor sign-in off and set it up again. Restoring the old key works too. A team member without recovery codes asks an admin for a reset. Nobody can reset the owner from the dashboard or the API; that takes access to the Cloudflare account:
+
+```bash
+npx wrangler d1 execute uptime-monitor --remote --command "DELETE FROM two_factor WHERE account = 'owner'; DELETE FROM login_attempts WHERE client = 'code:owner'"
+```
+
+Afterwards the owner signs in with the password alone. Changing `ADMIN_PASSWORD_HASH` does not turn two-factor sign-in off.
+
 ### Moving to another account
 
 Export under **Settings** with a passphrase, deploy the new Worker, then import the file there. The new Worker may use a different `ENCRYPTION_KEY`. Without a passphrase, the file holds no credentials: affected tests and journeys arrive paused, alert channels must be added again and heartbeats get new addresses. History, team members and API keys are never exported. An import only adds; it does not change what is already there.
@@ -137,8 +158,9 @@ Export under **Settings** with a passphrase, deploy the new Worker, then import 
 
 - **Regenerate `ADMIN_PASSWORD_HASH`** with `npm run password:hash`. Earlier hashes used 210,000 PBKDF2 iterations, which deployed Workers reject (the limit is 100,000), so they are refused.
 - `npm run deploy` applies migrations `0003` to `0005` before publishing. The first backfills daily statistics from existing results; the others add tables and columns without changing existing data. It also creates the `RegionProbe` Durable Object, which the Free plan supports.
+- Migration `0010` adds a table for two-factor sign-in. It is off for everyone until they turn it on, and existing sessions stay valid.
 - Domain monitoring and slowdown alerts are on for existing sites. Turn them off in a site's settings if you do not want them.
-- Keep `ENCRYPTION_KEY` unchanged. Changing it makes stored credentials unreadable; affected checks are skipped with a warning until you save them again.
+- Keep `ENCRYPTION_KEY` unchanged. Changing it makes stored credentials unreadable; affected checks are skipped with a warning until you save them again, and accounts with two-factor sign-in need a recovery code (see "Locked out").
 - Changing the password or `SESSION_SECRET` signs out every session.
 
 ## Operations
@@ -171,4 +193,4 @@ The same steps run in GitHub Actions. Integration tests apply the real migration
 
 ## Security notes
 
-Beacon rejects localhost and literal private-network URLs, strips URL credentials, follows only bounded same-origin discovery redirects, and limits response inspection to 1 MB. API and journey credentials and webhook URLs are encrypted with `ENCRYPTION_KEY` before entering D1. Only sandbox-confirmed mutating checks and sandbox-host browser journeys are accepted. Sessions use `SameSite=Strict`, HTTP-only cookies, signed expiry data, and same-origin mutation checks. Failed logins are limited to 10 per client address in 15 minutes. Credentials are never forwarded when a check is redirected to another origin, and must be entered again when a test is moved to one. Team passwords are stored as salted PBKDF2 hashes and API keys as SHA-256 hashes. View-only accounts are refused every change by the Worker, not just by the interface, and do not see heartbeat addresses. Backup credentials are encrypted with AES-GCM under a key derived from the passphrase, so choose a long one. Heartbeat addresses are public by design: they contain a random 192-bit token and can only record a ping.
+Beacon rejects localhost and literal private-network URLs, strips URL credentials, follows only bounded same-origin discovery redirects, and limits response inspection to 1 MB. API and journey credentials and webhook URLs are encrypted with `ENCRYPTION_KEY` before entering D1. Only sandbox-confirmed mutating checks and sandbox-host browser journeys are accepted. Sessions use `SameSite=Strict`, HTTP-only cookies, signed expiry data, and same-origin mutation checks. Failed logins are limited to 10 per client address in 15 minutes, and wrong authenticator codes to 10 per account in 24 hours. Recovery codes have 80 random bits and are stored as SHA-256 hashes. Credentials are never forwarded when a check is redirected to another origin, and must be entered again when a test is moved to one. Team passwords are stored as salted PBKDF2 hashes and API keys as SHA-256 hashes. View-only accounts are refused every change by the Worker, not just by the interface, and do not see heartbeat addresses. Backup credentials are encrypted with AES-GCM under a key derived from the passphrase, so choose a long one. Heartbeat addresses are public by design: they contain a random 192-bit token and can only record a ping.

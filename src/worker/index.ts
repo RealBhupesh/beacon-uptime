@@ -7,6 +7,7 @@ import { D1Repository, MAX_SITES } from "./db/repository";
 import type { AppContext } from "./context";
 import { AccessStore } from "./db/access-store";
 import { MaintenanceStore } from "./db/maintenance-store";
+import { accountOf, TwoFactorStore } from "./db/two-factor-store";
 import { hashApiKey, passwordSchema, type Principal } from "./domain/access";
 import { describeActivity } from "./domain/activity";
 import { createPasswordHash, createSessionToken, readSessionToken, verifyPassword } from "./domain/auth";
@@ -23,11 +24,13 @@ import { createJourneysRoutes } from "./routes/journeys";
 import { createIncidentsRoutes, createMaintenanceRoutes, createSettingsRoutes } from "./routes/operations";
 import { parseId } from "./routes/params";
 import { createSitesRoutes } from "./routes/sites";
+import { createTwoFactorRoutes } from "./routes/two-factor";
 import { runQueueBatch, runScheduled } from "./scheduled";
 import { sendTestAlert } from "./services/alert-delivery";
 import { exportBackup, exportSchema, importBackup, importSchema } from "./services/backup";
 import { RegionProbe } from "./services/region-probe";
 import type { MonitorQueueMessage } from "./services/scheduler";
+import { spendSignInCode } from "./services/second-factor";
 import { forgetStatusPage, publicStatus } from "./services/status-page";
 import type { Env } from "./types";
 
@@ -129,7 +132,7 @@ async function tooManyAttempts(context: Context<AppContext>, client: string): Pr
 }
 
 app.post("/api/auth/login", async (context) => {
-  const body = await context.req.json<{ username?: unknown; password?: unknown } | null>();
+  const body = await context.req.json<{ username?: unknown; password?: unknown; code?: unknown } | null>();
   const password = body?.password;
   const username = typeof body?.username === "string" ? body.username.trim().toLowerCase().slice(0, 100) : "";
   const isOwner = username === "" || username === "owner";
@@ -147,10 +150,27 @@ app.post("/api/auth/login", async (context) => {
   const valid = await verifyPassword(password, user?.passwordHash ?? context.env.ADMIN_PASSWORD_HASH);
   if (!valid || (!isOwner && !user?.enabled)) return context.json(rejected, 401);
 
+  const secondFactor = new TwoFactorStore(context.env.DB);
+  const account = accountOf(user?.id);
+  // Read before the second factor: if that is being turned on right now, this session must be among the ended ones.
+  const session = user ? { uid: user.id, ver: user.sessionVersion } : { ver: await secondFactor.ownerSessionVersion() };
+  let signedIn = "Signed in";
+  if ((await secondFactor.get(account))?.enabledAt) {
+    // No session and no reset of any limit yet: the password alone proves only half.
+    if (body?.code === undefined) return context.json({ authenticated: false, codeRequired: true });
+    const spent = await spendSignInCode(context.env, context.var.repository, account, body.code);
+    if ("failure" in spent) {
+      const { error, status, retryAfter } = spent.failure;
+      if (retryAfter) context.header("retry-after", String(retryAfter));
+      return context.json({ error, codeRequired: true }, status === 400 ? 401 : status);
+    }
+    if (spent.accepted === "recovery") signedIn = "Signed in with a recovery code";
+  }
+
   await context.var.repository.clearLoginAttempts(client);
-  await startSession(context, user && { uid: user.id, ver: user.sessionVersion });
+  await startSession(context, session);
   if (user) await access.recordLogin(user.id);
-  await record(context, user?.name ?? "Owner", "Signed in");
+  await record(context, user?.name ?? "Owner", signedIn);
   return context.json({ authenticated: true });
 });
 
@@ -164,7 +184,10 @@ async function identify(context: Context<AppContext>): Promise<Principal | null>
   const token = getCookie(context, "beacon_session");
   const claims = token ? await readSessionToken(token, sessionSigningKey(context.env)) : null;
   if (!claims) return null;
-  if (claims.uid === undefined) return { kind: "owner", id: null, name: "Owner", role: "admin" };
+  if (claims.uid === undefined) {
+    const current = await new TwoFactorStore(context.env.DB).ownerSessionVersion();
+    return (claims.ver ?? 1) === current ? { kind: "owner", id: null, name: "Owner", role: "admin" } : null;
+  }
   // Looked up every time, so removing someone or changing their role takes effect at once.
   const user = await access.getUser(claims.uid);
   if (!user?.enabled || user.sessionVersion !== claims.ver) return null;
@@ -251,6 +274,7 @@ app.post("/api/auth/password", async (context) => {
   return context.json({ changed: true });
 });
 
+app.route("/api/auth", createTwoFactorRoutes({ startSession, tooManyAttempts }));
 app.route("/api/sites", createSitesRoutes());
 app.route("/api/sites/:siteId/checks", createChecksRoutes());
 app.route("/api/sites/:siteId/journeys", createJourneysRoutes());

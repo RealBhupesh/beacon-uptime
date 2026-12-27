@@ -486,3 +486,22 @@ export const auditLog = sqliteTable(
   },
   (table) => [index("audit_log_time_idx").on(table.occurredAt)],
 );
+
+export const twoFactor = sqliteTable(
+  "two_factor",
+  {
+    /** "owner" or "user:<id>"; the owner has no row in users. */
+    account: text("account").primaryKey(),
+    userId: integer("user_id").references(() => users.id, { onDelete: "cascade" }),
+    /** Encrypted with ENCRYPTION_KEY. */
+    secretJson: text("secret_json").notNull(),
+    /** null while setup is waiting for its first code. */
+    enabledAt: text("enabled_at"),
+    /** The newest time step a code was accepted for; older or equal ones are refused. */
+    lastStep: integer("last_step").notNull().default(0),
+    /** SHA-256 hashes of the unused recovery codes, each followed by a space. */
+    recoveryHashes: text("recovery_hashes").notNull().default(""),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("two_factor_user_idx").on(table.userId)],
+);

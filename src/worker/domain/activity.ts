@@ -15,6 +15,10 @@ const NAMED: Record<string, string> = {
   "PUT channels/email/rules": "Changed the email rules",
   "POST notifications/test": "Sent a test alert",
   "POST auth/password": "Changed their password",
+  "POST auth/two-factor/enable": "Turned on two-factor sign-in",
+  "POST auth/two-factor/disable": "Turned off two-factor sign-in",
+  "POST auth/two-factor/recovery-codes": "Created new recovery codes",
+  "POST auth/sessions/revoke": "Signed out their other devices",
   "POST export": "Exported the setup",
   "POST import": "Imported a setup",
 };
@@ -59,6 +63,7 @@ export function describeActivity(method: string, path: string, body?: { enabled?
   const verb =
     rest[0] === "enabled" ? (body?.enabled ? "Resumed" : "Paused")
     : rest[0] === "test" ? "Tested"
+    : rest[0] === "two-factor" ? "Reset two-factor sign-in of"
     : rest[0] === "discovery" ? "Searched for endpoints of"
     : method === "DELETE" ? "Deleted"
     : method === "POST" ? "Added"

@@ -69,7 +69,7 @@ export interface SessionClaims {
   exp: number;
   /** Absent for the owner, who signs in with the configured admin password. */
   uid?: number;
-  /** Matches the user's session version; raising that signs the user out everywhere. */
+  /** Matches the account's session version; raising that signs it out everywhere. Older owner sessions have none. */
   ver?: number;
 }
 

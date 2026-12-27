@@ -16,5 +16,5 @@
     "noEmit": true,
     "jsx": "react-jsx"
   },
-  "include": ["src/client", "test/client.test.tsx"]
+  "include": ["src/client", "test/client.test.tsx", "test/two-factor-client.test.tsx"]
 }
